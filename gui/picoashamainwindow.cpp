@@ -1,14 +1,34 @@
 #include <algorithm>
-#include <numbers>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QDir>
 #include <QFileDialog>
+#include <QActionGroup>
 #include <QFrame>
+#include <QGroupBox>
+#include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
+#include <QProxyStyle>
+#include <QSettings>
+#include <QTimer>
+#include <QToolButton>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QVariant>
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <cstdio>
+#include <windows.h>
+#endif
 
 #include "picoashamainwindow.h"
+#include "i18n.h"
 #include "remotedevice.h"
 
 static QString widgetNameFromConnID(uint16_t connID)
@@ -16,12 +36,93 @@ static QString widgetNameFromConnID(uint16_t connID)
     return QString("remote_connid_%1").arg(connID);
 }
 
+namespace
+{
+// Agrandit l'icône (globe) du menu des langues
+class GlobeMenuStyle : public QProxyStyle
+{
+public:
+    int pixelMetric(PixelMetric metric, QStyleOption const* option = nullptr,
+                    QWidget const* widget = nullptr) const override
+    {
+        if (metric == QStyle::PM_SmallIconSize) {
+            return 24;
+        }
+        return QProxyStyle::pixelMetric(metric, option, widget);
+    }
+};
+} // namespace
+
 PicoAshaMainWindow::PicoAshaMainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     m_currPairDlg = nullptr;
     m_mainWidget = new QWidget;
+
+    // Bouton "Language" avec l'icône globe. Son menu propose la langue
+    // de l'ordinateur (automatique) ou une langue choisie.
+    auto langBtn = new QToolButton;
+    {
+        auto langMenu = new QMenu(langBtn);
+        auto menuStyle = new GlobeMenuStyle;
+        menuStyle->setParent(langMenu);
+        langMenu->setStyle(menuStyle);
+
+        auto langGroup = new QActionGroup(this);
+        langGroup->setExclusive(true);
+        QString const saved = i18n::savedLanguage();
+
+        auto autoAct = langMenu->addAction(
+            i18n::autoIcon(),
+            tr("Use computer language (automatic): %1").arg(i18n::nativeName(i18n::systemLanguage())));
+        autoAct->setCheckable(true);
+        autoAct->setData(QString());
+        autoAct->setChecked(saved.isEmpty());
+        langGroup->addAction(autoAct);
+        langMenu->addSeparator();
+
+        for (auto const& code : i18n::availableLanguages()) {
+            auto act = langMenu->addAction(i18n::nativeName(code));
+            act->setCheckable(true);
+            act->setData(code);
+            act->setChecked(code == saved);
+            langGroup->addAction(act);
+        }
+        // Un choix qui n'existe plus : retour sur "automatique"
+        if (!saved.isEmpty() && !langGroup->checkedAction()) {
+            autoAct->setChecked(true);
+        }
+
+        QObject::connect(langGroup, &QActionGroup::triggered, this, [this](QAction* act) {
+            QString const code = act->data().toString();   // "" = automatique
+            if (code == i18n::savedLanguage()) {
+                return;
+            }
+            i18n::setSavedLanguage(code);
+            auto ans = QMessageBox::question(
+                this, this->windowTitle(),
+                tr("The language will change when the application restarts. Restart now?"));
+            if (ans == QMessageBox::Yes) {
+                i18n::restartApplication();
+            }
+        });
+
+        langBtn->setText(tr("Language"));
+        langBtn->setIcon(i18n::autoIcon());
+        langBtn->setIconSize(QSize(20, 20));
+        langBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        langBtn->setPopupMode(QToolButton::InstantPopup);
+        langBtn->setMenu(langMenu);
+    }
     auto mainVBox = new QVBoxLayout;
+
+    auto langRow = new QHBoxLayout;
+    m_debugCheck = new QCheckBox(tr("Debug Mode"));
+    m_debugCheck->setToolTip(tr("Show the commands, HCI logging and terminal log.\nNot needed for normal use."));
+    langRow->addWidget(m_debugCheck);
+    langRow->addStretch();
+    langRow->addWidget(langBtn);
+    mainVBox->addLayout(langRow);
 
     m_remoteFrame = new QFrame;
     auto remoteHBox = new QHBoxLayout;
@@ -41,72 +142,120 @@ PicoAshaMainWindow::PicoAshaMainWindow(QWidget *parent)
     m_remoteFrame->setLayout(remoteHBox);
     mainVBox->addWidget(m_remoteFrame);
 
-    auto cmdGroup = new QGroupBox("Send Commands");
+    m_cmdGroup = new QGroupBox(tr("Send Commands"));
     auto cmdLayout = new QHBoxLayout;
     cmdLayout->addStretch();
 
     m_cmdStreamingEnabledBtn = new QPushButton;
-    m_cmdStreamingEnabledBtn->setToolTip("Stop or start ASHA streaming.\n"
+    m_cmdStreamingEnabledBtn->setToolTip(tr("Stop or start ASHA streaming.\n"
                                          "This can be useful to restart audio streaming if you "
-                                         "encounter stereo sync issues.");
+                                         "encounter stereo sync issues."));
     cmdLayout->addWidget(m_cmdStreamingEnabledBtn);
 
     m_cmdConnAllowedBtn = new QPushButton;
-    m_cmdConnAllowedBtn->setToolTip("Allow or deny hearing aids from connecting to Pico-ASHA.\n"
+    m_cmdConnAllowedBtn->setToolTip(tr("Allow or deny hearing aids from connecting to Pico-ASHA.\n"
                                     "This can be useful if you want to stream from another "
-                                    "device such as a mobile phone.");
+                                    "device such as a mobile phone."));
     cmdLayout->addWidget(m_cmdConnAllowedBtn);
 
-    m_cmdRestartBtn = new QPushButton("Restart");
-    m_cmdRestartBtn->setToolTip("Restarts Pico-ASHA.\n"
+    m_cmdRestartBtn = new QPushButton(tr("Restart"));
+    m_cmdRestartBtn->setToolTip(tr("Restarts Pico-ASHA.\n"
                                 "It can be useful if your previously connected "
-                                "hearing aids stop connecting.");
+                                "hearing aids stop connecting."));
     cmdLayout->addWidget(m_cmdRestartBtn);
 
-    m_cmdRemoveBondBtn = new QPushButton("Unpair");
-    m_cmdRemoveBondBtn->setToolTip("Unpair connected hearing aids.\n"
+    m_cmdRemoveBondBtn = new QPushButton(tr("Unpair"));
+    m_cmdRemoveBondBtn->setToolTip(tr("Unpair connected hearing aids.\n"
                                    "As Pico-ASHA only supports one set of hearing aids at a time,\n"
-                                   "this allows pairing a different set of hearing aids.");
+                                   "this allows pairing a different set of hearing aids."));
     cmdLayout->addWidget(m_cmdRemoveBondBtn);
 
     cmdLayout->addStretch();
-    cmdGroup->setLayout(cmdLayout);
-    mainVBox->addWidget(cmdGroup);
+    m_cmdGroup->setLayout(cmdLayout);
+    mainVBox->addWidget(m_cmdGroup);
 
-    auto usbGroup = new QGroupBox("USB Settings");
-    auto usbLayout = new QHBoxLayout;
+    auto usbGroup = new QGroupBox(tr("USB Settings"));
+    auto usbVBox = new QVBoxLayout;
+    auto usbLayout = new QHBoxLayout;       // ligne 1 : réglages USB
+    auto usbAudioLayout = new QHBoxLayout;  // ligne 2 : Audio Setting Experimental
     usbLayout->addStretch();
 
-    auto usbUacLabel = new QLabel("UAC Version");
+    auto usbUacLabel = new QLabel(tr("UAC Version"));
     usbLayout->addWidget(usbUacLabel);
 
-    m_USBUacVersCombo = new QComboBox();
-    m_USBUacVersCombo->addItem("UAC1", QVariant(1u));
-    m_USBUacVersCombo->addItem("UAC2", QVariant(2u));
-    m_USBUacVersCombo->setToolTip("Change USB Audio Class version.\n"
-                               "Most people should stick with UAC2, however UAC1 may be compatible "
-                               "with older operating systems such as Windows XP - 8.\n"
-                               "This setting will persist, allowing you to set it on one device, "
-                               "then plug it into an older device that only supports UAC1.");
-    usbLayout->addWidget(m_USBUacVersCombo);
+    m_USBUacCombo = new QComboBox;
+    m_USBUacCombo->addItem(QStringLiteral("UAC2"), 2);
+    m_USBUacCombo->addItem(QStringLiteral("UAC1"), 1);
+    m_USBUacCombo->setMinimumHeight(30);
+    m_USBUacCombo->setToolTip(tr("Change USB Audio Class version.\n"
+                                 "Most people should stick with UAC2, however UAC1 may be compatible "
+                                 "with older operating systems such as Windows XP - 8.\n"
+                                 "This setting will persist, allowing you to set it on one device, "
+                                 "then plug it into an older device that only supports UAC1."));
+    usbUacLabel->setToolTip(m_USBUacCombo->toolTip());
+    usbLayout->addWidget(m_USBUacCombo);
 
-    auto usbVolMinLabel = new QLabel("Min Volume");
+    auto usbVolMinLabel = new QLabel(tr("Min Volume"));
+    usbVolMinLabel->setToolTip(tr("Level at the bottom of the Windows slider (just above mute), in ASHA steps (0.375 dB).\nBelow -127 (-47.6 dB), the hearing aids' floor, the level is\nobtained by digitally attenuating the audio."));
     usbLayout->addWidget(usbVolMinLabel);
     m_USBVolMinSpin = new QSpinBox();
-    m_USBVolMinSpin->setRange(-127, 0);
+    m_USBVolMinSpin->setRange(-240, -1);
     usbLayout->addWidget(m_USBVolMinSpin);
 
-    auto usbVolMaxLabel = new QLabel("Max Volume");
+    auto usbVolMaxLabel = new QLabel(tr("Max Volume"));
+    usbVolMaxLabel->setToolTip(tr("Level at 100% on the Windows slider, in ASHA steps (0.375 dB)."));
     usbLayout->addWidget(usbVolMaxLabel);
     m_USBVolMaxSpin = new QSpinBox();
-    m_USBVolMaxSpin->setRange(-127, 0);
+    m_USBVolMaxSpin->setRange(-240, 0);
     usbLayout->addWidget(m_USBVolMaxSpin);
 
-    m_USBSettingsBtn = new QPushButton("Update");
+    auto usbDigThrLabel = new QLabel(tr("Digital Attenuation Below"));
+    usbDigThrLabel->setToolTip(tr("Level (ASHA steps, 0.375 dB) under which the hearing aids' volume stays fixed\n"
+                               "and the audio signal is attenuated digitally instead, like the volume\n"
+                               "slider of a web browser (gives very quiet levels).\n"
+                               "-127 = only below the hearing aids' own floor.\n"
+                               "Equal to Max Volume = fully digital volume (hearing aids' volume never moves)."));
+    usbLayout->addWidget(usbDigThrLabel);
+    m_USBDigThrSpin = new QSpinBox();
+    m_USBDigThrSpin->setRange(-240, -1);
+    usbLayout->addWidget(m_USBDigThrSpin);
+
+    m_USBSettingsBtn = new QPushButton(tr("Update"));
     usbLayout->addWidget(m_USBSettingsBtn);
 
     usbLayout->addStretch();
-    usbGroup->setLayout(usbLayout);
+
+    // Ligne 2 : "Audio Setting Experimental"
+    usbAudioLayout->addStretch();
+
+    auto usbAudioLabel = new QLabel(tr("AUDIO SETTING EXPERIMENTAL :"));
+    usbAudioLabel->setToolTip(tr("Experimental: these two values are the differences between the volume settings above.\n"
+                              "Changing one updates the setting it depends on, and the other value follows."));
+    usbAudioLayout->addWidget(usbAudioLabel);
+
+    auto usbOsplLabel = new QLabel(tr("Maximum Output Level (dB SPL)"));
+    usbOsplLabel->setToolTip(tr("Digital Attenuation Below - Min Volume (0 or more).\n"
+                             "Changing it moves Digital Attenuation Below."));
+    usbAudioLayout->addWidget(usbOsplLabel);
+    m_USBOsplSpin = new QSpinBox();
+    m_USBOsplSpin->setRange(0, 239);
+    m_USBOsplSpin->setValue(0);
+    usbAudioLayout->addWidget(m_USBOsplSpin);
+
+    auto usbRefGainLabel = new QLabel(tr("Reference Test Gain (dB)"));
+    usbRefGainLabel->setToolTip(tr("Max Volume - Digital Attenuation Below (0 or more).\n"
+                                "Changing it moves Max Volume."));
+    usbAudioLayout->addWidget(usbRefGainLabel);
+    m_USBRefGainSpin = new QSpinBox();
+    m_USBRefGainSpin->setRange(0, 240);
+    m_USBRefGainSpin->setValue(0);
+    usbAudioLayout->addWidget(m_USBRefGainSpin);
+
+    usbAudioLayout->addStretch();
+
+    usbVBox->addLayout(usbLayout);
+    usbVBox->addLayout(usbAudioLayout);
+    usbGroup->setLayout(usbVBox);
     mainVBox->addWidget(usbGroup);
 
 
@@ -118,58 +267,72 @@ PicoAshaMainWindow::PicoAshaMainWindow(QWidget *parent)
         emit cmdStreamingEnabledBtnClicked(!m_streamingEnabled);
     });
     QObject::connect(m_cmdRemoveBondBtn, &QPushButton::clicked, this, [=, this](bool clicked) {
-        auto ans = QMessageBox::question(this, this->windowTitle(), "Are you sure you want to unpair connected hearing aids?");
+        auto ans = QMessageBox::question(this, this->windowTitle(), tr("Are you sure you want to unpair connected hearing aids?"));
         if (ans == QMessageBox::Yes) {
             emit cmdRemoveBondBtnClicked();
         }
     });
-    QObject::connect(m_USBUacVersCombo, &QComboBox::activated, this, [=, this](int index) {
+    // Saisie validée (Entrée, flèches, perte de focus) : pas de calcul à chaque frappe
+    for (auto* spin : {m_USBVolMinSpin, m_USBVolMaxSpin, m_USBDigThrSpin, m_USBOsplSpin, m_USBRefGainSpin}) {
+        spin->setKeyboardTracking(false);
+    }
+    QObject::connect(m_USBUacCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         setUSBSettingsBtnState();
     });
-    QObject::connect(m_USBVolMinSpin, &QSpinBox::valueChanged, this, [=, this](int value) {
-        setUSBSettingsBtnState();
+    QObject::connect(m_USBVolMinSpin, &QSpinBox::valueChanged, this, [this](int) {
+        onUsbFieldEdited(UsbField::MinVol);
     });
-    QObject::connect(m_USBVolMaxSpin, &QSpinBox::valueChanged, this, [=, this](int value) {
-        setUSBSettingsBtnState();
+    QObject::connect(m_USBVolMaxSpin, &QSpinBox::valueChanged, this, [this](int) {
+        onUsbFieldEdited(UsbField::MaxVol);
+    });
+    QObject::connect(m_USBDigThrSpin, &QSpinBox::valueChanged, this, [this](int) {
+        onUsbFieldEdited(UsbField::DigThr);
+    });
+    QObject::connect(m_USBOsplSpin, &QSpinBox::valueChanged, this, [this](int) {
+        onUsbFieldEdited(UsbField::MaxOut);
+    });
+    QObject::connect(m_USBRefGainSpin, &QSpinBox::valueChanged, this, [this](int) {
+        onUsbFieldEdited(UsbField::RefGain);
     });
     QObject::connect(m_USBSettingsBtn, &QPushButton::clicked, this, [=, this](bool clicked) {
         emit usbSettingsBtnClicked(fromUsbWidgets());
     });
+
+    // Valeurs d'une première installation : UAC2, Min Volume -240, Max Volume 0,
+    // Digital Attenuation Below -127. La Pico envoie ensuite ses valeurs réelles.
+    setUsbVolumeFields(-240, 0, -127);
 
     setConnectionsAllowed(false);
     setAudioStreamingEnabled(false);
     setCmdBtnsEnabled(false);
     setUSBWidgetsEnabled(false);
 
-    auto hciGroup = new QGroupBox("HCI Logging");
+    m_hciGroup = new QGroupBox(tr("HCI Logging"));
     auto hciLayout = new QHBoxLayout;
     m_hciActionBtn = new QPushButton;
-    m_hciActionBtn->setToolTip("Start or stop HCI logging.\n"
-                               "This can be useful to help diagnose pairing and connection issues,\n"
-                               "especially for hearing aids which have not previously been tested.\n"
-                               "Not required for general use.");
+    m_hciActionBtn->setToolTip(tr("Start or stop saving the HCI packets to the log file.\n"
+                               "If no file has been chosen yet, you will be asked where to save it.\n"
+                               "Useful to help diagnose pairing and connection issues."));
     setHciActionBtnStart(false);
-    m_hciPathBtn = new QPushButton("Browse...");
-    m_hciPathLbl = new QLabel("Set HCI logging path");
+    m_hciBrowseBtn = new QPushButton(tr("Browse..."));
+    m_hciBrowseBtn->setToolTip(tr("Choose where the HCI log file is saved."));
+    m_hciPathLbl = new QLabel(tr("HCI log: (not set)"));
+    m_hciPathLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
     hciLayout->addWidget(m_hciActionBtn, 0);
-    hciLayout->addWidget(m_hciPathBtn, 0);
+    hciLayout->addWidget(m_hciBrowseBtn, 0);
     hciLayout->addWidget(m_hciPathLbl, 1);
-    hciGroup->setLayout(hciLayout);
-    mainVBox->addWidget(hciGroup);
-
-    QObject::connect(m_hciPathBtn, &QPushButton::clicked, this, [=, this](bool clicked) {
-        auto filename = QFileDialog::getSaveFileName(this, "Create HCI Log File", "", "btsnoop (*.log)");
-        if (!filename.isEmpty()) {
-            m_hciPathLbl->setText(filename);
-            emit hciLogPathChanged(filename);
-        }
-    });
+    m_hciGroup->setLayout(hciLayout);
+    mainVBox->addWidget(m_hciGroup);
 
     QObject::connect(m_hciActionBtn, &QPushButton::clicked, this, [=, this](bool clicked) {
         emit hciLogActionBtnClicked();
     });
+    QObject::connect(m_hciBrowseBtn, &QPushButton::clicked, this, [=, this](bool clicked) {
+        askHciLogPath();
+    });
 
     m_logWidget = new QPlainTextEdit;
+    m_logWidget->setLayoutDirection(Qt::LeftToRight);   // journal technique, en anglais
     m_logWidget->setLineWrapMode(QPlainTextEdit::NoWrap);
     m_logWidget->setReadOnly(true);
     m_logWidget->setCenterOnScroll(true);
@@ -178,14 +341,23 @@ PicoAshaMainWindow::PicoAshaMainWindow(QWidget *parent)
     m_mainWidget->setLayout(mainVBox);
     setCentralWidget(m_mainWidget);
 
+    // Mode Debug : désactivé par défaut, le choix est mémorisé
+    {
+        QSettings settings(QStringLiteral("Pico-ASHA"), QStringLiteral("PicoASHAGui"));
+        bool const debug = settings.value(QStringLiteral("debugMode"), false).toBool();
+        m_debugCheck->setChecked(debug);
+        setDebugMode(debug, false);
+    }
+    QObject::connect(m_debugCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        QSettings settings(QStringLiteral("Pico-ASHA"), QStringLiteral("PicoASHAGui"));
+        settings.setValue(QStringLiteral("debugMode"), checked);
+        setDebugMode(checked, true);
+    });
+
     m_serialConnectedStatus = new QLabel();
     onSerialConnected(false);
 
-    m_encodeTimesLabel = new QLabel();
-    m_encodeTimes.reserve(1000);
-
     QStatusBar* mainStatusBar = new QStatusBar;
-    mainStatusBar->addPermanentWidget(m_encodeTimesLabel);
     mainStatusBar->addPermanentWidget(m_serialConnectedStatus);
     setStatusBar(mainStatusBar);
 }
@@ -302,9 +474,9 @@ void PicoAshaMainWindow::setConnectionsAllowed(bool allowed)
 {
     m_connectionsAllowed = allowed;
     if (m_connectionsAllowed) {
-        m_cmdConnAllowedBtn->setText("Disable Connections");
+        m_cmdConnAllowedBtn->setText(tr("Disable Connections"));
     } else {
-        m_cmdConnAllowedBtn->setText("Enable Connections");
+        m_cmdConnAllowedBtn->setText(tr("Enable Connections"));
     }
 }
 
@@ -312,21 +484,29 @@ void PicoAshaMainWindow::setAudioStreamingEnabled(bool enabled)
 {
     m_streamingEnabled = enabled;
     if (m_streamingEnabled) {
-        m_cmdStreamingEnabledBtn->setText("Stop Audio");
+        m_cmdStreamingEnabledBtn->setText(tr("Stop Audio"));
     } else {
-        m_cmdStreamingEnabledBtn->setText("Start Audio");
+        m_cmdStreamingEnabledBtn->setText(tr("Start Audio"));
     }
 }
 
 void PicoAshaMainWindow::setUSBInfo(const asha::comm::USBInfo &usb_info)
 {
     m_usbInfo = usb_info;
-    int uac_ver = static_cast<int>(m_usbInfo.uac_vers);
-    int vol_min = static_cast<int>(m_usbInfo.min_vol) / 96;
-    int vol_max = static_cast<int>(m_usbInfo.max_vol) / 96;
-    m_USBUacVersCombo->setCurrentIndex(uac_ver - 1);
-    m_USBVolMinSpin->setValue(vol_min);
-    m_USBVolMaxSpin->setValue(vol_max);
+    m_usbInfo.reserved = 0U; // unused
+    // Normalise (older firmware sends the plain UAC version)
+    m_usbInfo.uac_vers = asha::comm::USBInfo::pack_uac(m_usbInfo.uac(), m_usbInfo.dig_thr_steps());
+    int const uac_ver = static_cast<int>(m_usbInfo.uac());
+    int const vol_min = static_cast<int>(m_usbInfo.min_vol) / 96;
+    int const vol_max = static_cast<int>(m_usbInfo.max_vol) / 96;
+
+    QSignalBlocker blockUac(m_USBUacCombo);
+    int const uacIndex = m_USBUacCombo->findData(uac_ver == 1 ? 1 : 2);
+    m_USBUacCombo->setCurrentIndex(uacIndex >= 0 ? uacIndex : 0);
+
+    // Valeurs de fonctionnement de la Pico. Maximum Output Level et Reference Test Gain
+    // en sont déduits (jamais négatifs) : ils ne sont stockés nulle part.
+    setUsbVolumeFields(vol_min, vol_max, m_usbInfo.dig_thr_steps());
     setUSBSettingsBtnState();
 }
 
@@ -340,16 +520,165 @@ void PicoAshaMainWindow::setUSBSettingsBtnState()
     }
 }
 
+void PicoAshaMainWindow::setUsbVolumeFields(int minVol, int maxVol, int digThr)
+{
+    // Met à jour les cinq champs sans déclencher onUsbFieldEdited()
+    m_syncingUsb = true;
+    m_USBVolMinSpin->setValue(minVol);
+    m_USBVolMaxSpin->setValue(maxVol);
+    m_USBDigThrSpin->setValue(digThr);
+    m_USBOsplSpin->setValue(std::max(0, digThr - minVol));      // Maximum Output Level
+    m_USBRefGainSpin->setValue(std::max(0, maxVol - digThr));   // Reference Test Gain
+    m_syncingUsb = false;
+}
+
+void PicoAshaMainWindow::onUsbFieldEdited(UsbField field)
+{
+    if (m_syncingUsb) {
+        return;
+    }
+    int minVol = m_USBVolMinSpin->value();
+    int maxVol = m_USBVolMaxSpin->value();
+    int digThr = m_USBDigThrSpin->value();
+
+    // On garde toujours Min Volume <= Digital Attenuation Below <= Max Volume.
+    // Une modification ne déplace que ce qu'elle doit : le réglage visé, puis,
+    // seulement si l'ordre ci-dessus l'exige, son voisin.
+    switch (field) {
+    case UsbField::MinVol:      // le minimum monte : pousse le seuil, puis le maximum
+        digThr = std::max(digThr, minVol);
+        maxVol = std::max(maxVol, digThr);
+        break;
+    case UsbField::MaxVol:      // le maximum descend : ramène le seuil, puis le minimum
+        digThr = std::min(digThr, maxVol);
+        minVol = std::min(minVol, digThr);
+        break;
+    case UsbField::DigThr:      // le seuil sort de [minimum, maximum] : entraîne la borne
+        minVol = std::min(minVol, digThr);
+        maxVol = std::max(maxVol, digThr);
+        break;
+    case UsbField::MaxOut:      // Maximum Output Level = seuil - minimum : déplace le seuil
+        digThr = std::clamp(minVol + m_USBOsplSpin->value(), minVol, -1);
+        maxVol = std::max(maxVol, digThr);
+        break;
+    case UsbField::RefGain:     // Reference Test Gain = maximum - seuil : déplace le maximum
+        maxVol = std::clamp(digThr + m_USBRefGainSpin->value(), digThr, 0);
+        break;
+    }
+    setUsbVolumeFields(minVol, maxVol, digThr);
+    setUSBSettingsBtnState();
+}
+
+#ifdef Q_OS_WIN
+// L'application est graphique (sans console). En mode Debug, on ouvre une
+// fenêtre "terminal" qui affiche les messages (qDebug) ; on la ferme sinon.
+static void setConsoleVisible(bool visible)
+{
+    static bool shown = false;
+    if (visible == shown) {
+        return;
+    }
+    if (visible) {
+        if (!AllocConsole()) {
+            return;
+        }
+        FILE* f = nullptr;
+        freopen_s(&f, "CONOUT$", "w", stdout);
+        freopen_s(&f, "CONOUT$", "w", stderr);
+        qInstallMessageHandler([](QtMsgType, QMessageLogContext const&, QString const& msg) {
+            fprintf(stderr, "%s\n", msg.toLocal8Bit().constData());
+            fflush(stderr);
+        });
+        SetConsoleTitleW(L"Pico-ASHA - Debug");
+        if (HWND hwnd = GetConsoleWindow()) {
+            // Console réduite dans la barre des tâches, sans prendre le focus :
+            // il suffit de cliquer dessus pour l'afficher
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            // Fermer la console avec sa croix tuerait l'application : on retire ce bouton
+            if (HMENU menu = GetSystemMenu(hwnd, FALSE)) {
+                DeleteMenu(menu, SC_CLOSE, MF_BYCOMMAND);
+            }
+        }
+    } else {
+        qInstallMessageHandler(nullptr);
+        FreeConsole();
+    }
+    shown = visible;
+}
+#endif
+
+void PicoAshaMainWindow::setDebugMode(bool enabled, bool resizeWindow)
+{
+#ifdef Q_OS_WIN
+    setConsoleVisible(enabled);
+#endif
+    m_cmdGroup->setVisible(enabled);
+    m_hciGroup->setVisible(enabled);
+    m_logWidget->setVisible(enabled);
+    if (resizeWindow) {
+        // Une fois la mise en page recalculée, la fenêtre reprend la taille de son contenu
+        QTimer::singleShot(0, this, [this]() {
+            if (!isMaximized() && !isFullScreen()) {
+                adjustSize();
+            }
+        });
+    }
+}
+
+QString PicoAshaMainWindow::hciLogPath() const
+{
+    return m_hciLogPath;
+}
+
+QString PicoAshaMainWindow::askHciLogPath()
+{
+    QString start = m_hciLogPath;
+    if (start.isEmpty()) {
+        QString const docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        start = QDir(docs.isEmpty() ? QDir::homePath() : docs).filePath("HCI.log");
+    }
+    QString const path = QFileDialog::getSaveFileName(this, tr("Save HCI log as"), start,
+                                                      tr("HCI log (*.log *.btsnoop);;All files (*)"));
+    if (!path.isEmpty()) {
+        m_hciLogPath = path;
+        setHciLogPath(path);
+    }
+    return path;
+}
+
+void PicoAshaMainWindow::setHciBrowseEnabled(bool enabled)
+{
+    m_hciBrowseBtn->setEnabled(enabled);
+}
+
+int PicoAshaMainWindow::connectedRemoteCount() const
+{
+    int count = 0;
+    for (auto r : m_remotes) {
+        if (!r->objectName().isEmpty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 void PicoAshaMainWindow::setHciActionBtnStart(bool enabled)
 {
-    m_hciActionBtn->setText("HCI Start");
+    m_hciActionBtn->setText(tr("HCI Start"));
     m_hciActionBtn->setEnabled(enabled);
 }
 
 void PicoAshaMainWindow::setHciActionBtnStop(bool enabled)
 {
-    m_hciActionBtn->setText("HCI Stop");
+    m_hciActionBtn->setText(tr("HCI Stop"));
     m_hciActionBtn->setEnabled(enabled);
+}
+
+void PicoAshaMainWindow::setHciLogPath(QString const& path)
+{
+    QString const nativePath = QDir::toNativeSeparators(path);
+    m_hciPathLbl->setText(tr("HCI log: %1").arg(nativePath));
+    m_hciPathLbl->setToolTip(nativePath);
 }
 
 void PicoAshaMainWindow::onAdPacketReceived(const asha::comm::AdvertisingPacket &ad_pkt)
@@ -363,21 +692,6 @@ void PicoAshaMainWindow::onAdPacketReceived(const asha::comm::AdvertisingPacket 
     m_currPairDlg->setAdPacket(ad_pkt);
 }
 
-void PicoAshaMainWindow::updateEncodeTimes(const int16_t *times, size_t count)
-{
-    for (size_t i = 0; i < count; ++i) {
-        m_encodeTimes.append(times[i]);
-    }
-    if (m_encodeTimes.size() >= 1000) {
-        auto min = *(std::min_element(m_encodeTimes.begin(), m_encodeTimes.end()));
-        auto max = *(std::max_element(m_encodeTimes.begin(), m_encodeTimes.end()));
-        auto avg = std::accumulate(m_encodeTimes.begin(), m_encodeTimes.end(), 0.0) / m_encodeTimes.size();
-
-        m_encodeTimesLabel->setText(QString("MIN: %1    AVG: %2    MAX: %3").arg(min).arg(avg).arg(max));
-        m_encodeTimes.clear();
-    }
-}
-
 void PicoAshaMainWindow::onPairDialogAcceptedRejected()
 {
     m_currPairDlg->deleteLater();
@@ -386,20 +700,21 @@ void PicoAshaMainWindow::onPairDialogAcceptedRejected()
 
 asha::comm::USBInfo PicoAshaMainWindow::fromUsbWidgets()
 {
-    auto uac_ver = static_cast<uint16_t>(m_USBUacVersCombo->currentData().toUInt());
+    uint16_t const uac_ver = static_cast<uint16_t>(m_USBUacCombo->currentData().toInt() == 1 ? 1 : 2);
     auto min_vol = static_cast<int16_t>(m_USBVolMinSpin->value() * 96);
     auto max_vol = static_cast<int16_t>(m_USBVolMaxSpin->value() * 96);
-    return {.uac_vers = uac_ver, .min_vol = min_vol, .max_vol = max_vol, .reserved = 0U};
+    auto packed = asha::comm::USBInfo::pack_uac(uac_ver, m_USBDigThrSpin->value());
+    return {.uac_vers = packed, .min_vol = min_vol, .max_vol = max_vol, .reserved = 0U};
 }
 
 void PicoAshaMainWindow::onSerialConnected(bool connected)
 {
     m_serialConnected = connected;
     if (m_serialConnected) {
-        m_serialConnectedStatus->setText("Connected");
+        m_serialConnectedStatus->setText(tr("Connected"));
         m_serialConnectedStatus->setStyleSheet("QLabel { color : green; }");
     } else {
-        m_serialConnectedStatus->setText("Not Connected");
+        m_serialConnectedStatus->setText(tr("Not Connected"));
         m_serialConnectedStatus->setStyleSheet("QLabel { color : red; }");
     }
 }
@@ -414,16 +729,19 @@ void PicoAshaMainWindow::setCmdBtnsEnabled(bool enabled)
 
 void PicoAshaMainWindow::setUSBWidgetsEnabled(bool enabled)
 {
-    m_USBUacVersCombo->setEnabled(enabled);
-    m_USBVolMinSpin->setEnabled(enabled);
-    m_USBVolMaxSpin->setEnabled(enabled);
-    if (!enabled) {
-        m_USBSettingsBtn->setEnabled(enabled);
+    m_USBUacCombo->setEnabled(enabled);
+    for (auto* spin : {m_USBVolMinSpin, m_USBVolMaxSpin, m_USBDigThrSpin, m_USBOsplSpin, m_USBRefGainSpin}) {
+        spin->setEnabled(enabled);
+    }
+    if (enabled) {
+        setUSBSettingsBtnState();
+    } else {
+        m_USBSettingsBtn->setEnabled(false);
     }
 }
 
 void PicoAshaMainWindow::setPicoAshaVerStr(const QString &version)
 {
-    m_serialConnectedStatus->setText(QString("Connected :: %1").arg(version));
+    m_serialConnectedStatus->setText(tr("Connected :: %1").arg(version));
 }
 

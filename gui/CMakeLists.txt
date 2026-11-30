@@ -28,6 +28,27 @@ qt_add_executable(PicoASHAGui
     picoashamainwindow.cpp
     pairdialog.h 
     pairdialog.cpp
+    i18n.h
+    i18n.cpp
+    seriallink.h
+    seriallink.cpp
+)
+
+# Traductions de l'interface : un fichier JSON par langue (code ISO 639-1),
+# embarqué dans l'exécutable. Ajouter une langue = ajouter un fichier dans translations/.
+file(GLOB PICOASHA_I18N_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/translations/*.json")
+qt_add_resources(PicoASHAGui "i18n"
+    PREFIX "/i18n"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/translations"
+    FILES ${PICOASHA_I18N_FILES}
+)
+
+# Icône globe du menu de langue : flags/auto.png
+file(GLOB PICOASHA_FLAG_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/flags/*.png")
+qt_add_resources(PicoASHAGui "flags"
+    PREFIX "/flags"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/flags"
+    FILES ${PICOASHA_FLAG_FILES}
 )
 
 target_include_directories(PicoASHAGui PUBLIC "${ASHA_COMM_INCLUDE_PATH}" "${ASHA_COMM_LIB_PATH}")
@@ -36,15 +57,15 @@ target_include_directories(PicoASHAGui PUBLIC "${ASHA_COMM_INCLUDE_PATH}" "${ASH
 # If you are developing for iOS or macOS you should consider setting an
 # explicit, fixed bundle identifier manually though.
 set_target_properties(PicoASHAGui PROPERTIES
+    # Windows : application graphique (sous-système "windows"), sans fenêtre de terminal
+    WIN32_EXECUTABLE TRUE
 #    MACOSX_BUNDLE_GUI_IDENTIFIER com.example.appPicoASHAGui
     MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
     MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
     MACOSX_BUNDLE TRUE
 )
 
-target_link_libraries(PicoASHAGui
-    PRIVATE Qt6::Widgets Qt6::SerialPort
-)
+target_link_libraries(PicoASHAGui PRIVATE Qt6::Widgets Qt6::SerialPort)
 
 include(GNUInstallDirs)
 install(TARGETS PicoASHAGui

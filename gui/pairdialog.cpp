@@ -10,7 +10,7 @@ PairDialog::PairDialog(QWidget *parent) : QDialog(parent)
     m_adListWidget = new QListWidget(this);
     m_adListWidget->setSelectionMode(QAbstractItemView::SingleSelection);
     QDialogButtonBox* bb = new QDialogButtonBox(this);
-    bb->addButton("Pair", QDialogButtonBox::AcceptRole);
+    bb->addButton(tr("Pair"), QDialogButtonBox::AcceptRole);
     QObject::connect(bb, &QDialogButtonBox::accepted, this, [=,this]() {
         auto selections = m_adListWidget->selectedItems();
         if (!selections.empty()) {

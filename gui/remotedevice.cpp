@@ -76,7 +76,7 @@ void RemoteDevice::setAddr(const uint8_t *addr)
 
 void RemoteDevice::setPairedBonded(bool paired)
 {
-    m_pairedAndBondedLabel.setText(paired ? "Yes" : "No");
+    m_pairedAndBondedLabel.setText(paired ? tr("Yes") : tr("No"));
 }
 
 void RemoteDevice::setPsm(uint16_t psm)
@@ -121,8 +121,8 @@ void RemoteDevice::setSwVersion(QString const& swVersion)
 
 void RemoteDevice::setSide(Side side)
 {
-    QString sideStr = side == Side::Left ? "Left"
-                      : side == Side::Right ? "Right" : "Side Unknown";
+    QString sideStr = side == Side::Left ? tr("Left")
+                      : side == Side::Right ? tr("Right") : tr("Side Unknown");
     setTitle(sideStr);
     m_cachedProps.side = side;
 }
@@ -137,8 +137,8 @@ void RemoteDevice::setSide(asha::comm::CSide side)
 
 void RemoteDevice::setMode(Mode mode)
 {
-    QString modeStr = mode == Mode::Mono ? "Mono"
-                      : mode == Mode::Binaural ? "Binaural" : "Unknown";
+    QString modeStr = mode == Mode::Mono ? tr("Mono")
+                      : mode == Mode::Binaural ? tr("Binaural") : tr("Unknown");
     m_modeLabel.setText(modeStr);
     m_cachedProps.mode = mode;
 }
@@ -153,7 +153,7 @@ void RemoteDevice::setMode(asha::comm::CMode mode)
 
 void RemoteDevice::setAudioStreaming(bool audioStreaming)
 {
-    m_audioStreamingLabel.setText(audioStreaming ? "Yes" : "No");
+    m_audioStreamingLabel.setText(audioStreaming ? tr("Yes") : tr("No"));
 }
 
 void RemoteDevice::setCurrVolume(int8_t currVol)
@@ -163,7 +163,7 @@ void RemoteDevice::setCurrVolume(int8_t currVol)
 
 void RemoteDevice::setG24KHz(bool enabled)
 {
-    m_g72224Label.setText(enabled ? "Supported" : "Unsupported");
+    m_g72224Label.setText(enabled ? tr("Supported") : tr("Unsupported"));
     m_cachedProps.g24kHZ = enabled;
 }
 
@@ -175,22 +175,22 @@ void RemoteDevice::setCurrBattery(uint8_t currBattery)
 
 void RemoteDevice::setDefaultValues()
 {
-    setTitle("Side Unknown");
+    setTitle(tr("Side Unknown"));
 
     m_connIDLabel.setText("0");
     m_hciConnHandleLabel.setText("0x00");
     m_addrLabel.setText("00:00:00:00:00:00");
-    m_pairedAndBondedLabel.setText("No");
+    m_pairedAndBondedLabel.setText(tr("No"));
     m_deviceNameLabel.setText("");
     m_mfgNameLabel.setText("");
     m_modelNameLabel.setText("");
     m_fwVersionLabel.setText("");
     m_swVersionLabel.setText("");
-    m_modeLabel.setText("Unknown");
-    m_g72224Label.setText("Unsupported");
+    m_modeLabel.setText(tr("Unknown"));
+    m_g72224Label.setText(tr("Unsupported"));
     m_psmLabel.setText("0x00");
     m_l2CIDLabel.setText("0x00");
-    m_audioStreamingLabel.setText("No");
+    m_audioStreamingLabel.setText(tr("No"));
     m_currVolumeLabel.setText("-128");
     m_currBatteryBar.setValue(0);
 }
@@ -212,7 +212,7 @@ void RemoteDevice::setGreyedOut(bool enabled)
 
 void RemoteDevice::setupUI()
 {
-    auto addRowToLayout = [this] (const char* header, QLabel* val) {
+    auto addRowToLayout = [this] (QString const& header, QLabel* val) {
         val->setStyleSheet("font-weight: normal");
         this->m_formLayout.addRow(header, val);
     };
@@ -220,25 +220,25 @@ void RemoteDevice::setupUI()
     setStyleSheet("font-weight: bold");
     setAlignment(Qt::AlignHCenter);
 
-    addRowToLayout("Connection ID", &m_connIDLabel);
-    addRowToLayout("HCI Conn Handle", &m_hciConnHandleLabel);
-    addRowToLayout("Address", &m_addrLabel);
-    addRowToLayout("Paired and Bonded", &m_pairedAndBondedLabel);
-    addRowToLayout("Device Name", &m_deviceNameLabel);
-    addRowToLayout("Make", &m_mfgNameLabel);
-    addRowToLayout("Model", &m_modelNameLabel);
-    addRowToLayout("FW Version", &m_fwVersionLabel);
-    addRowToLayout("SW Version", &m_swVersionLabel);
-    addRowToLayout("Mode", &m_modeLabel);
-    addRowToLayout("24 kHz Support", &m_g72224Label);
-    addRowToLayout("PSM", &m_psmLabel);
-    addRowToLayout("L2CAP CID", &m_l2CIDLabel);
-    addRowToLayout("Audio Streaming", &m_audioStreamingLabel);
-    addRowToLayout("Current Volume", &m_currVolumeLabel);
+    addRowToLayout(tr("Connection ID"), &m_connIDLabel);
+    addRowToLayout(tr("HCI Conn Handle"), &m_hciConnHandleLabel);
+    addRowToLayout(tr("Address"), &m_addrLabel);
+    addRowToLayout(tr("Paired and Bonded"), &m_pairedAndBondedLabel);
+    addRowToLayout(tr("Device Name"), &m_deviceNameLabel);
+    addRowToLayout(tr("Make"), &m_mfgNameLabel);
+    addRowToLayout(tr("Model"), &m_modelNameLabel);
+    addRowToLayout(tr("FW Version"), &m_fwVersionLabel);
+    addRowToLayout(tr("SW Version"), &m_swVersionLabel);
+    addRowToLayout(tr("Mode"), &m_modeLabel);
+    addRowToLayout(tr("24 kHz Support"), &m_g72224Label);
+    addRowToLayout(tr("PSM"), &m_psmLabel);
+    addRowToLayout(tr("L2CAP CID"), &m_l2CIDLabel);
+    addRowToLayout(tr("Audio Streaming"), &m_audioStreamingLabel);
+    addRowToLayout(tr("Current Volume"), &m_currVolumeLabel);
 
     m_currBatteryBar.setRange(0, 10);
     m_currBatteryBar.setFormat("%v/%m");
-    this->m_formLayout.addRow("Current Battery", &m_currBatteryBar);
+    this->m_formLayout.addRow(tr("Current Battery"), &m_currBatteryBar);
 
     setLayout(&m_formLayout);
 }

@@ -4,7 +4,7 @@
 #include <QObject>
 #include <QByteArray>
 #include <QFile>
-#include <QSerialPort>
+#include "seriallink.h"
 #include <QString>
 #include <QStringListModel>
 #include <QTextStream>
@@ -47,7 +47,18 @@ private:
 
     void writeHciPacket(const char* data, size_t len);
 
-    QSerialPort m_serial;
+    bool openHciLog(QString const& path);
+    void closeHciLog();
+    bool startHciLogging(QString const& path);
+    void stopHciLogging();
+    void sendHciDumpCommand(bool enable);
+
+    // Après un Update des réglages USB la Pico redémarre : une fois les deux
+    // appareils reconnectés, relance le flux audio (comme un appui sur BOOTSEL)
+    void sendAudioRestartCommand();
+    void maybeScheduleAudioResync();
+
+    SerialLink m_serial;
     QByteArray m_currPacket;
 
     QTimer connect_timer;
@@ -60,7 +71,7 @@ private:
     bool m_logOpened;
     QTextStream m_logStream;
 
-    bool m_serialConnected;
+    bool m_serialConnected = false;
 
     QString m_paFirmwareVers;
 
@@ -69,6 +80,9 @@ private:
     QString m_hciLoggingPath;
 
     bool m_hciLoggingEnabled;
+
+    bool m_audioResyncAfterReboot = false;  // un Update vient d'être envoyé
+    bool m_audioResyncWaiting = false;      // en attente des deux appareils
 
     QString m_errMsg;
 
@@ -87,9 +101,8 @@ signals:
 public slots:
     void onConnectTimer();
     void onIntroTimer();
-    void onSerialError(QSerialPort::SerialPortError error);
+    void onSerialDisconnected();
     void onSerialReadyRead();
-    void onHciLogPathChanged(QString const& path);
     void onHciLogActionBtnClicked();
     void onCmdRestartBtnClicked();
     void onCmdConnAllowedBtnClicked(bool allowed);

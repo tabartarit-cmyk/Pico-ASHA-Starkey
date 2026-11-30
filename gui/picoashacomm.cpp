@@ -1,8 +1,13 @@
+#include <utility>
+
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDebug>
+#include <QDir>
+#include <QFileInfo>
 #include <QObject>
 #include <QMap>
-#include <QSerialPortInfo>
+#include <QStandardPaths>
 #include <QUrl>
 #include <QtEndian>
 
@@ -16,25 +21,24 @@ constexpr int timer_interval = 1000;
 
 QMap<QByteArray, RemoteDevice::CachedProps> cached_remote_props;
 
+// Fichier journal : à côté du programme
+static QString writableFilePath(QString const& name)
+{
+    return name;
+}
+
 PicoAshaComm::PicoAshaComm(QObject *parent)
     : QObject{parent}, m_serial(this), connect_timer(this), m_hciLoggingEnabled(false)
 {
     m_ui = new PicoAshaMainWindow;
     m_ui->setHciActionBtnStart(false);
 
-    m_serial.setBaudRate(QSerialPort::Baud115200);
-    m_serial.setDataBits(QSerialPort::Data8);
-    m_serial.setStopBits(QSerialPort::OneStop);
-    m_serial.setParity(QSerialPort::NoParity);
-    m_serial.setFlowControl(QSerialPort::HardwareControl);
-
     QObject::connect(&connect_timer, &QTimer::timeout, this, &PicoAshaComm::onConnectTimer);
-    QObject::connect(&m_serial, &QSerialPort::errorOccurred, this, &PicoAshaComm::onSerialError);
-    QObject::connect(&m_serial, &QSerialPort::readyRead, this, &PicoAshaComm::onSerialReadyRead);
+    QObject::connect(&m_serial, &SerialLink::disconnected, this, &PicoAshaComm::onSerialDisconnected);
+    QObject::connect(&m_serial, &SerialLink::readyRead, this, &PicoAshaComm::onSerialReadyRead);
 
     QObject::connect(&intro_timer, &QTimer::timeout, this, &PicoAshaComm::onIntroTimer);
 
-    QObject::connect(m_ui, &PicoAshaMainWindow::hciLogPathChanged, this, &PicoAshaComm::onHciLogPathChanged);
     QObject::connect(m_ui, &PicoAshaMainWindow::hciLogActionBtnClicked, this, &PicoAshaComm::onHciLogActionBtnClicked);
     QObject::connect(m_ui, &PicoAshaMainWindow::cmdRestartBtnClicked, this, &PicoAshaComm::onCmdRestartBtnClicked);
     QObject::connect(m_ui, &PicoAshaMainWindow::cmdConnAllowedBtnClicked, this, &PicoAshaComm::onCmdConnAllowedBtnClicked);
@@ -45,7 +49,7 @@ PicoAshaComm::PicoAshaComm(QObject *parent)
 
     connect_timer.start(timer_interval);
 
-    m_logFile.setFileName("pico-asha.log");
+    m_logFile.setFileName(writableFilePath("pico-asha.log"));
     m_logOpened = m_logFile.open(QFile::WriteOnly | QFile::Truncate);
     if (m_logOpened) {
         m_logStream.setDevice(&m_logFile);
@@ -60,33 +64,25 @@ PicoAshaComm::~PicoAshaComm()
         m_logStream.flush();
         m_logFile.close();
     }
+    closeHciLog();
     closeSerial();
     delete m_ui;
 }
 
 void PicoAshaComm::onConnectTimer()
 {
-    auto serial_ports = QSerialPortInfo::availablePorts();
-    for (auto& p : serial_ports) {
-        qDebug() << "Serial port description: " << p.description();
-        if (p.vendorIdentifier() == 0xCafe && p.productIdentifier() == 16401U) {
-            m_serial.setPort(p);
-            if (m_serial.open(QIODevice::ReadWrite)) {
-                connect_timer.stop();
-                qDebug() << "Serial port opened to " << p.description();
-                m_serialConnected = true;
-                m_serial.setDataTerminalReady(true);
-                m_ui->onSerialConnected(true);
-                intro_timer.start(250);
-                sendCommandPacket(
-                    {
-                        .cmd = asha::comm::Command::IntroPacket,
-                        .cmd_status = asha::comm::CmdStatus::CmdOk,
-                        .data = {}
-                    }
-                );
+    if (m_serial.tryOpen()) {
+        connect_timer.stop();
+        m_serialConnected = true;
+        m_ui->onSerialConnected(true);
+        intro_timer.start(250);
+        sendCommandPacket(
+            {
+                .cmd = asha::comm::Command::IntroPacket,
+                .cmd_status = asha::comm::CmdStatus::CmdOk,
+                .data = {}
             }
-        }
+        );
     }
 }
 
@@ -97,28 +93,24 @@ void PicoAshaComm::onIntroTimer()
     m_serialConnected = false;
     m_ui->onSerialConnected(false);
     m_ui->removeRemotes();
+    if (!m_hciLoggingEnabled) {
+        m_ui->setHciActionBtnStart(false);
+    }
     intro_timer.stop();
     connect_timer.start(timer_interval);
 }
 
-void PicoAshaComm::onSerialError(QSerialPort::SerialPortError error)
+void PicoAshaComm::onSerialDisconnected()
 {
-    using enum QSerialPort::SerialPortError;
-    switch(error) {
-    case NoError:
-        break;
-    case ResourceError:
-        m_serialConnected = false;
-        m_serial.close();
-        m_ui->onSerialConnected(false);
-        m_ui->removeRemotes();
-        qDebug() << "Serial port disconnected";
-        connect_timer.start(timer_interval);
-        break;
-    default:
-        qDebug() << "Serial port error: " << error;
-        break;
+    m_serialConnected = false;
+    m_serial.close();
+    m_ui->onSerialConnected(false);
+    m_ui->removeRemotes();
+    if (!m_hciLoggingEnabled) {
+        m_ui->setHciActionBtnStart(false);
     }
+    qDebug() << "Serial port disconnected";
+    connect_timer.start(timer_interval);
 }
 
 void PicoAshaComm::onSerialReadyRead()
@@ -140,68 +132,23 @@ void PicoAshaComm::onSerialReadyRead()
     }
 }
 
-void PicoAshaComm::onHciLogPathChanged(const QString &path)
-{
-    m_hciLoggingPath = path;
-    if (!m_hciLoggingEnabled) {
-        m_ui->setHciActionBtnStart(true);
-    }
-}
-
 void PicoAshaComm::onHciLogActionBtnClicked()
 {
-    using namespace asha::comm;
     if (m_hciLoggingEnabled) {
-        if (m_hciLogFile.isOpen()) {
-            m_hciLogFile.close();
-        }
-        m_hciLoggingEnabled = false;
-        m_ui->setHciActionBtnStart(!m_hciLoggingPath.isEmpty());
-        sendCommandPacket(
-            {
-                .cmd = Command::HCIDump,
-                .cmd_status = CmdStatus::CmdOk,
-                .data = {.enable_hci = false}
-            }
-        );
-    } else {
-        if (m_hciLoggingPath.isEmpty()) {
-            setErrMsg("Log path not set");
-            return;
-        }
-        if (m_hciLogFile.isOpen()) {
-            m_hciLogFile.close();
-        }
-        m_hciLogFile.setFileName(m_hciLoggingPath);
-        if (!m_hciLogFile.open(QIODevice::WriteOnly)) {
-            setErrMsg(m_hciLogFile.errorString());
-            return;
-        }
-
-        struct {
-            char id_pattern[8] = "btsnoop";
-            uint32_t version = 1;
-            uint32_t data_type = 1002; // H4
-        } btsnoop_file_header;
-
-        btsnoop_file_header.version = qToBigEndian(btsnoop_file_header.version);
-        btsnoop_file_header.data_type = qToBigEndian(btsnoop_file_header.data_type);
-
-        if (m_hciLogFile.write((const char*)&btsnoop_file_header, sizeof(btsnoop_file_header)) < 0) {
-            setErrMsg(m_hciLogFile.errorString());
-            return;
-        }
-        bool res = sendCommandPacket(
-            {
-                .cmd = Command::HCIDump,
-                .cmd_status = CmdStatus::CmdOk,
-                .data = {.enable_hci = true}
-            }
-        );
-        if (res) {
-            m_hciLoggingEnabled = true;
-            m_ui->setHciActionBtnStop(true);
-        }
+        stopHciLogging();
+        sendHciDumpCommand(false);
+        return;
+    }
+    // Start: use the file chosen with the Browse button, or ask for one.
+    QString path = m_ui->hciLogPath();
+    if (path.isEmpty()) {
+        path = m_ui->askHciLogPath();
+    }
+    if (path.isEmpty()) {
+        return;     // cancelled
+    }
+    if (startHciLogging(path)) {
+        sendHciDumpCommand(true);
     }
 }
 
@@ -274,6 +221,10 @@ void PicoAshaComm::onUsbSettingsBtnClicked(const asha::comm::USBInfo &usb_info)
         );
     if (res) {
         m_ui->setUSBInfo(usb_info);
+        // The Pico restarts to apply the settings (if they changed). If it does
+        // not restart within 30 s, forget about the resynchronisation.
+        m_audioResyncAfterReboot = true;
+        QTimer::singleShot(30000, this, [this]() { m_audioResyncAfterReboot = false; });
     }
 }
 
@@ -348,6 +299,20 @@ void PicoAshaComm::handleDecodedData(QByteArray const& decoded)
         m_ui->setConnectionsAllowed(intro.test_flag(IntroFlags::conn_allowed));
         m_ui->setAudioStreamingEnabled(intro.test_flag(IntroFlags::streaming_enabled));
         m_ui->setCmdBtnsEnabled(true);
+
+        // HCI logging is never started automatically: the HCI button becomes
+        // available once the Pico is connected.
+        if (!m_hciLoggingEnabled) {
+            m_ui->setHciActionBtnStart(true);
+        }
+
+        // The Pico has just restarted after a USB settings Update: once both
+        // hearing aids are connected again, restart the audio stream.
+        if (m_audioResyncAfterReboot) {
+            m_audioResyncAfterReboot = false;
+            m_audioResyncWaiting = true;
+            QTimer::singleShot(60000, this, [this]() { m_audioResyncWaiting = false; });
+        }
         break;
     }
     case Type::USBInfo:
@@ -380,6 +345,7 @@ void PicoAshaComm::handleDecodedData(QByteArray const& decoded)
         qDebug() << "\nGot RemoteInfo packet";
         memcpy(&info, decoded.constData() + sizeof header, sizeof info);
         m_ui->addRemote(info);
+        maybeScheduleAudioResync();
         break;
     case Type::Advert:
         AdvertisingPacket ad;
@@ -432,6 +398,7 @@ void PicoAshaComm::handleEventPacket(asha::comm::HeaderPacket const header, asha
                 r->setCachedProps(props);
             }
         }
+        maybeScheduleAudioResync();
         break;
     }
     case EventType::RemoteDisconnected:
@@ -601,7 +568,7 @@ void PicoAshaComm::handleEventPacket(asha::comm::HeaderPacket const header, asha
         if (rem) rem->setCurrVolume(pkt.data.volume);
         break;
     case EventType::G722EncTimings:
-        m_ui->updateEncodeTimes(pkt.data.encode_timings, 10);
+        // Plus émis par le firmware (statistiques d'encodage supprimées)
         break;
     }
 }
@@ -647,6 +614,9 @@ bool PicoAshaComm::checkError(const asha::comm::HeaderPacket header, const asha:
             break;
         case PAError::PAASHAServiceNotFound:
             status = "PA_ASHA_SERVICE_NOT_FOUND";
+            break;
+        case PAError::PAMFIServiceNotFound:
+            status = "PA_MFI_SERVICE_NOT_FOUND";
             break;
         case PAError::PARuntimeSettingsErr:
             status = "PA_RUNTIME_SETTINGS_ERR";
@@ -697,7 +667,6 @@ bool PicoAshaComm::appendLog(const QString &logLine)
 void PicoAshaComm::closeSerial()
 {
     if (m_serial.isOpen()) {
-        m_serial.setDataTerminalReady(false);
         m_serial.close();
     }
 }
@@ -735,12 +704,120 @@ bool PicoAshaComm::sendCommandPacket(asha::comm::CmdPacket const& cmd_pkt)
 
 void PicoAshaComm::writeHciPacket(const char *data, size_t len)
 {
-    if (!m_hciLoggingEnabled) {
-        m_hciLoggingEnabled = true;
-        m_ui->setHciActionBtnStop(true);
-    } else if (m_hciLoggingEnabled && m_hciLogFile.isOpen()) {
-        m_hciLogFile.write(data, len);
+    // While logging is on, every btsnoop record (including the first one) is
+    // written to the HCI log file.
+    if (!m_hciLoggingEnabled || !m_hciLogFile.isOpen()) {
+        return;
     }
+    if (m_hciLogFile.write(data, static_cast<qint64>(len)) < 0) {
+        appendLog(QString("HCI log write error: %1").arg(m_hciLogFile.errorString()));
+        stopHciLogging();
+        return;
+    }
+    // One flush per record: the file stays usable even if
+    // the application is killed or the Pico is unplugged.
+    m_hciLogFile.flush();
+}
+
+bool PicoAshaComm::openHciLog(QString const& path)
+{
+    closeHciLog();
+
+    m_hciLogFile.setFileName(path);
+    if (!m_hciLogFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+
+    struct {
+        char id_pattern[8] = "btsnoop";
+        uint32_t version = 1;
+        uint32_t data_type = 1002; // H4
+    } btsnoop_file_header;
+
+    btsnoop_file_header.version = qToBigEndian(btsnoop_file_header.version);
+    btsnoop_file_header.data_type = qToBigEndian(btsnoop_file_header.data_type);
+
+    if (m_hciLogFile.write((const char*)&btsnoop_file_header, sizeof(btsnoop_file_header)) < 0) {
+        m_hciLogFile.close();
+        return false;
+    }
+    m_hciLogFile.flush();
+    return true;
+}
+
+void PicoAshaComm::closeHciLog()
+{
+    if (m_hciLogFile.isOpen()) {
+        m_hciLogFile.flush();
+        m_hciLogFile.close();
+    }
+}
+
+bool PicoAshaComm::startHciLogging(QString const& path)
+{
+    if (openHciLog(path)) {
+        m_hciLoggingPath = path;
+        m_hciLoggingEnabled = true;
+        m_ui->setHciLogPath(path);
+        m_ui->setHciActionBtnStop(true);
+        m_ui->setHciBrowseEnabled(false);
+        appendLog(QString("HCI log: %1").arg(QDir::toNativeSeparators(path)));
+        return true;
+    }
+
+    appendLog(QString("Cannot open HCI log %1: %2")
+                  .arg(QDir::toNativeSeparators(path), m_hciLogFile.errorString()));
+    m_hciLoggingEnabled = false;
+    setErrMsg(m_hciLogFile.errorString());
+    m_ui->setHciActionBtnStart(m_serialConnected);
+    return false;
+}
+
+void PicoAshaComm::stopHciLogging()
+{
+    m_hciLoggingEnabled = false;
+    closeHciLog();
+    m_ui->setHciActionBtnStart(m_serialConnected);
+    m_ui->setHciBrowseEnabled(true);
+    appendLog("HCI log stopped");
+}
+
+void PicoAshaComm::maybeScheduleAudioResync()
+{
+    if (m_audioResyncWaiting && m_ui->connectedRemoteCount() >= 2) {
+        // Both hearing aids are back: give the second one time to finish its
+        // start-up, then restart the stream so both play together.
+        m_audioResyncWaiting = false;
+        QTimer::singleShot(5000, this, [this]() { sendAudioRestartCommand(); });
+    }
+}
+
+void PicoAshaComm::sendAudioRestartCommand()
+{
+    using namespace asha::comm;
+    if (!m_serialConnected) {
+        return;
+    }
+    if (sendCommandPacket(
+            {
+                .cmd = Command::AudioRestart,
+                .cmd_status = CmdStatus::CmdOk,
+                .data = {}
+            })) {
+        appendLog("Audio restarted after the USB settings update");
+    }
+}
+
+void PicoAshaComm::sendHciDumpCommand(bool enable)
+{
+    using namespace asha::comm;
+    sendCommandPacket(
+        {
+            .cmd = Command::HCIDump,
+            .cmd_status = CmdStatus::CmdOk,
+            .data = {.enable_hci = enable}
+        }
+    );
 }
 
 void PicoAshaComm::showUI() const

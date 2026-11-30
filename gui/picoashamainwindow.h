@@ -8,6 +8,8 @@
 #include <QLabel>
 #include <QList>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QGroupBox>
 #include <QSpinBox>
 
 #include "remotedevice.h"
@@ -47,16 +49,21 @@ public:
 
     void setHciActionBtnStart(bool enabled);
     void setHciActionBtnStop(bool enabled);
+    void setHciLogPath(QString const& path);
+    QString hciLogPath() const;
+    // Ouvre la fenêtre "Enregistrer sous" ; renvoie le chemin choisi (vide si annulé)
+    QString askHciLogPath();
+    void setHciBrowseEnabled(bool enabled);
+
+    // Nombre d'appareils auditifs actuellement connectés
+    int connectedRemoteCount() const;
 
     void onAdPacketReceived(asha::comm::AdvertisingPacket const& ad_pkt);
-
-    void updateEncodeTimes(const int16_t*, size_t count);
 
 public slots:
     void onPairDialogAcceptedRejected();
 
 signals:
-    void hciLogPathChanged(QString const& path);
     void hciLogActionBtnClicked();
     void cmdRestartBtnClicked();
     void cmdConnAllowedBtnClicked(bool allowed);
@@ -66,27 +73,44 @@ signals:
     void pairWithAddress(QByteArray const& addr, uint8_t addr_type);
 
 private:
+    // Les cinq réglages de volume sont liés :
+    //   Maximum Output Level = Digital Attenuation Below - Min Volume   (0 ou plus)
+    //   Reference Test Gain  = Max Volume - Digital Attenuation Below   (0 ou plus)
+    // et Min Volume <= Digital Attenuation Below <= Max Volume.
+    enum class UsbField { MinVol, MaxVol, DigThr, MaxOut, RefGain };
+    void onUsbFieldEdited(UsbField field);
+    void setUsbVolumeFields(int minVol, int maxVol, int digThr);
+    // Mode Debug : affiche ou masque les commandes, le journal HCI et le terminal
+    void setDebugMode(bool enabled, bool resizeWindow);
+
     QWidget* m_mainWidget;
     QFrame* m_remoteFrame;
     QPlainTextEdit* m_logWidget;
     QLabel* m_serialConnectedStatus;
-    QLabel* m_encodeTimesLabel;
-    QList<int16_t> m_encodeTimes;
     QList<RemoteDevice*> m_remotes;
+
+    QCheckBox* m_debugCheck;
+    QGroupBox* m_cmdGroup;
+    QGroupBox* m_hciGroup;
 
     QPushButton* m_cmdRestartBtn;
     QPushButton* m_cmdConnAllowedBtn;
     QPushButton* m_cmdStreamingEnabledBtn;
     QPushButton* m_cmdRemoveBondBtn;
 
-    QComboBox*   m_USBUacVersCombo;
+    QComboBox*   m_USBUacCombo;     // choix UAC2 / UAC1
     QSpinBox*    m_USBVolMinSpin;
     QSpinBox*    m_USBVolMaxSpin;
+    QSpinBox*    m_USBDigThrSpin;
+    QSpinBox*    m_USBOsplSpin;
+    QSpinBox*    m_USBRefGainSpin;
+    bool         m_syncingUsb = false;   // évite les boucles lors de la mise à jour des champs
     QPushButton* m_USBSettingsBtn;
 
     QPushButton* m_hciActionBtn;
-    QPushButton* m_hciPathBtn;
     QLabel* m_hciPathLbl;
+    QPushButton* m_hciBrowseBtn;
+    QString m_hciLogPath;
 
     PairDialog* m_currPairDlg;
 
@@ -94,7 +118,7 @@ private:
     bool m_connectionsAllowed;
     bool m_streamingEnabled;
 
-    asha::comm::USBInfo m_usbInfo;
+    asha::comm::USBInfo m_usbInfo{};
     asha::comm::USBInfo fromUsbWidgets();
 };
 
