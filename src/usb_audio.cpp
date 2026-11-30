@@ -51,15 +51,16 @@ static uint32_t current_sample_rate  = CFG_TUD_AUDIO_FUNC_1_RESOLUTION_RX * 1000
 
 constexpr uint8_t audio_channel_count = CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1;
 
+// The host is only offered 2 channels, 16 bit, 16 kHz: the sample rate of the
+// ASHA G.722 codec. The host converts any other source rate itself.
 static bool supported_sample_rate(uint32_t rate)
 {
-  return rate == 16'000u || rate == 48'000u;
+  return rate == 16'000u;
 }
 
 static uint16_t samples_per_frame(uint32_t rate)
 {
-  return rate == 16'000u ? ASHA_PCM_PACKET_SIZE :
-         rate == 48'000u ? ASHA_PCM_MAX_SAMPLES : 0u;
+  return rate == 16'000u ? ASHA_PCM_PACKET_SIZE : 0u;
 }
 
 static uint16_t bytes_per_frame(uint32_t rate)
@@ -77,8 +78,8 @@ static bool valid_audio_channel(uint8_t channel)
 static int8_t mute[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1] = {};       // +1 for master channel 0
 static int16_t volume[CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_RX + 1] = {};    // +1 for master channel 0
 
-// Buffer for speaker data, can support up to 48KHz
-static PCMStereoSample spk_buf[ASHA_PCM_MAX_SAMPLES] = {};
+// Buffer for 1 ms of speaker data (16 kHz)
+static PCMStereoSample spk_buf[ASHA_PCM_PACKET_SIZE] = {};
 
 static PCMStereoSample silence_buff[ASHA_PCM_PACKET_SIZE] = {0};
 
@@ -93,7 +94,13 @@ static constexpr uint32_t silence_timeout = 10'000ul;
 // straddle each other.  Treat only a sustained lack of complete USB frames as
 // the host having stopped audio, rather than stopping an ASHA stream on a
 // momentary underrun.
-static constexpr int64_t audio_packet_timeout_us = 5'000;
+//
+// The host also stops sending frames for a while whenever the PC's sound
+// pauses: seeking in a video, the end of a track, a switch to another player.
+// Ending the ASHA stream (ACP Stop) at each of those gaps made the aids drop
+// out, so keep the stream alive for this long and encode silence in the
+// meantime. Only a gap longer than this counts as the host having stopped audio.
+static constexpr int64_t audio_packet_timeout_us = 10'000'000;
 static absolute_time_t last_pcm_packet_time = 0;
 
 USBSettings usb_settings = {};
@@ -101,9 +108,10 @@ USBSettings usb_settings = {};
 USBSettings::operator bool() const
 {
   return (uac_version == 1 || uac_version == 2) 
-          && (min_vol <= ASHA_USB_VOL_MAX && min_vol >= ASHA_USB_VOL_MIN)
-          && (max_vol <= ASHA_USB_VOL_MAX && max_vol >= ASHA_USB_VOL_MIN)
-          && (max_vol >= min_vol);
+          && (min_vol <= ASHA_USB_VOL_MAX && min_vol >= ASHA_USB_VOL_MIN_EXT)
+          && (max_vol <= ASHA_USB_VOL_MAX && max_vol >= ASHA_USB_VOL_MIN_EXT)
+          && (max_vol >= min_vol)
+          && (dig_thr >= ASHA_USB_VOL_MIN_EXT && dig_thr < 0);
 }
 
 // Audio task pacing
@@ -302,14 +310,14 @@ static bool audio10_get_req_entity(uint8_t rhport, tusb_control_request_t const 
           case AUDIO10_CS_REQ_GET_MIN:
             TU_LOG2("    Get Volume min of channel: %u\r\n", channelNum);
             {
-              int16_t min = usb_settings.min_vol;
+              int16_t min = ASHA_WIN_RANGE_MIN;
               return tud_audio_buffer_and_schedule_control_xfer(rhport, p_request, &min, sizeof(min));
             }
 
           case AUDIO10_CS_REQ_GET_MAX:
             TU_LOG2("    Get Volume max of channel: %u\r\n", channelNum);
             {
-              int16_t max = usb_settings.max_vol;
+              int16_t max = ASHA_WIN_RANGE_MAX;
               return tud_audio_buffer_and_schedule_control_xfer(rhport, p_request, &max, sizeof(max));
   }
 
@@ -341,7 +349,7 @@ static bool audio10_get_req_entity(uint8_t rhport, tusb_control_request_t const 
 //--------------------------------------------------------------------+
 
 // List of supported sample rates for UAC2
-const uint32_t sample_rates[] = {16000, 48000};
+const uint32_t sample_rates[] = {16000};
 
 #define N_SAMPLE_RATES TU_ARRAY_SIZE(sample_rates)
 
@@ -412,8 +420,8 @@ static bool audio20_feature_unit_get_request(uint8_t rhport, audio20_control_req
     if (request->bRequest == AUDIO20_CS_REQ_RANGE) {
       audio20_control_range_2_n_t(1) range_vol = {
           .wNumSubRanges = tu_htole16(1),
-          .subrange = {{.bMin = tu_htole16(usb_settings.min_vol),
-                          .bMax = tu_htole16(usb_settings.max_vol), 
+          .subrange = {{.bMin = tu_htole16(ASHA_WIN_RANGE_MIN),
+                          .bMax = tu_htole16(ASHA_WIN_RANGE_MAX), 
                           .bRes = tu_htole16(ASHA_USB_VOL_RES)}}};
       TU_LOG1("Get channel %u volume range (%d, %d, %u) \r\n", request->bChannelNumber,
               range_vol.subrange[0].bMin, range_vol.subrange[0].bMax, range_vol.subrange[0].bRes);
@@ -624,6 +632,7 @@ static void audio_task()
         silence_counter = 0;
       }
       asha_audio_set_pcm_streaming_enabled((silence_counter >= silence_timeout) ? false : true);
+      asha_audio_set_silence_ms(silence_counter);
       asha_audio_encode_1ms_pcm(spk_buf, samples);
       return;
     }
@@ -634,6 +643,12 @@ static void audio_task()
     // silence interval, rather than inheriting the previous stream's count.
     silence_counter = 0;
     asha_audio_set_pcm_streaming_enabled(false);
+    asha_audio_set_silence_ms(0);
+  } else {
+    // No USB frame: silence is being encoded. Report how long this has lasted
+    // (a single missing frame is far below the threshold used to check the sync).
+    int64_t const gap_ms = absolute_time_diff_us(last_pcm_packet_time, now) / 1000;
+    asha_audio_set_silence_ms(std::max<uint32_t>(silence_counter, (uint32_t)gap_ms));
   }
   // Continue encoding silence while the USB FIFO catches up or the host stops.
   asha_audio_encode_1ms_pcm(silence_buff, ASHA_PCM_PACKET_SIZE);

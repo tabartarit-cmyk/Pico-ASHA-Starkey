@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -11,9 +12,6 @@ extern "C" {
 
 // Number of samples per ms
 #define ASHA_PCM_PACKET_SIZE 16u
-
-// Max number of samples per ms
-#define ASHA_PCM_MAX_SAMPLES 48u
 
 // Stereo packet is twice the size of mono
 #define ASHA_PCM_STEREO_PACKET_SIZE 32u
@@ -47,6 +45,21 @@ extern "C" {
 #define ASHA_USB_VOL_RES      96 // 96/256 is the step between ASHA volume levels
 #define ASHA_USB_VOL_MUTE -32768
 
+// Volume range announced to the host OS (fixed). The Min/Max volume settings
+// no longer change it: they only define the level sent to the hearing aids
+// at the bottom and top of the host's volume slider.
+#define ASHA_WIN_RANGE_MIN -11808 // -123 steps (-46.1dB)
+#define ASHA_WIN_RANGE_MAX      0
+
+// Extended lower bound for the configurable minimum volume (-90dB). Levels
+// below ASHA_USB_VOL_MIN cannot be sent to the hearing aids, so they are
+// produced by digitally attenuating the PCM signal instead.
+#define ASHA_USB_VOL_MIN_EXT -23040
+
+// Digital gain is Q15: 32768 = unity
+#define ASHA_DIGITAL_GAIN_UNITY 32768u
+
+
 enum AshaAudioSide {
     AudioLeft,
     AudioRight,
@@ -77,9 +90,6 @@ void asha_audio_encode_1ms_pcm(struct PCMStereoSample* samples, uint16_t count);
  */
 uint8_t* asha_audio_get_encoded_at_index(enum AshaAudioSide side, uint32_t index);
 
-#ifdef PICO_ASHA_ENC_STATS
-int16_t* asha_audio_get_encoding_time_at_index(uint32_t index);
-#endif
 
 /**
  * Set the current volume, as provided by USB
@@ -87,6 +97,13 @@ int16_t* asha_audio_get_encoding_time_at_index(uint32_t index);
 //void asha_audio_set_curr_usb_vol(enum AshaAudioSide side, int16_t usb_volume);
 
 void asha_audio_set_curr_usb_vol(int16_t main_vol, int16_t left_vol, int16_t right_vol);
+
+/**
+ * Set the digital gain (Q15, 32768 = unity) applied to the left/right PCM
+ * before encoding. Used for levels below the hearing aids' volume floor.
+ */
+void asha_audio_set_digital_gain(uint32_t left_q15, uint32_t right_q15);
+
 
 /**
  * Get the current volume, as provided by USB
@@ -128,6 +145,13 @@ void asha_audio_set_pcm_streaming_enabled(bool enabled);
  * Gets state of PCM audio
  */
 bool asha_audio_get_pcm_streaming_enabled();
+
+/**
+ * Duration (ms) of the current silence in the PCM audio received from the host
+ * (0 while there is sound). Used to check the L/R synchronisation during silences.
+ */
+void asha_audio_set_silence_ms(uint32_t ms);
+uint32_t asha_audio_get_silence_ms();
 
 #ifdef __cplusplus
 }

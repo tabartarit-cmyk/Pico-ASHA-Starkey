@@ -30,10 +30,6 @@ Go to the [Download](download.md) page to download firmware and the GUI applicat
     your hearing devices may fail to pair or connect
 
 
-!!! Note
-
-    Linux users will most likely need to belong to the `dialout` group to gain serial port permissions
-
 To get started using the GUI, follow the following steps: 
 
 1. Unzip the GUI application somewhere, and launch `PicoASHAGui.exe` from the `bin` folder. It should look like:
@@ -92,6 +88,16 @@ Once paired, streaming audio is incredibly simple. Just select `Pico-ASHA adapte
 sound devices in your OS. The OS volume control should be able to control the streaming audio volume 
 in your hearing device.
 
+## BOOTSEL button
+
+Once the firmware is running, the `BOOTSEL` button on the Pico can be used without the GUI:
+
+- **One short press**: restarts the audio stream (both hearing aids restart together). If the hearing aids
+  have been disconnected, a single press reconnects them.
+- **Two short presses in a row**: disconnects the hearing aids (the LED turns off), for example to use them
+  with another device such as a mobile phone.
+- **Press and hold for 2 seconds or more**: forgets the pairing and starts a new automatic pairing.
+
 ## Updating firmware
 
 You can update firmware using steps 2 & 3 from the first start instructions. Your hearing devices 
@@ -100,10 +106,6 @@ will remain paired after the firmware update.
 It is recommended to also download the latest GUI application with the firmware.
 
 ## GUI Guide
-
-!!! Note
-
-    Linux users will most likely need to belong to the `dialout` group to gain serial port permissions
 
 The GUI can provide some useful tools for diagnostics and limited control.
 
@@ -118,7 +120,13 @@ etc. It also shows the current streaming volume as well as the battery level (ou
 
 This section is purely informational.
 
-### Send Commands
+### Debug Mode
+
+By default the GUI only shows the two hearing devices at the top and the USB Settings. Tick **Debug Mode**
+(top left) to show the full interface: Send Commands, HCI Logging and the log window. The choice is remembered
+the next time the GUI starts.
+
+### Send Commands (Debug Mode)
 
 You can currently send a few useful commands:
 
@@ -133,30 +141,47 @@ they can be connected to another device such as an Android phone.
 - **Unpair**: Pico ASHA only supports one set of hearing devices at a time. This allows starting 
 the pairing process again, potentially with a different set of hearing devices.
 
-### USB Settings (from version 0.3.0)
+### USB Settings
 
-- **USB Audio Class version**: Select which version of the USB Audio Class to use. The default 
-is to use UAC2. If you want to use Pico-ASHA with an older operating system such as Windows XP - 8, 
-you can switch to UAC1. Tested working on Windows XP (although the serial connection for the GUI 
+- **UAC Version**: Select which version of the USB Audio Class to use from the drop-down list. The default
+is UAC2. If you want to use Pico-ASHA with an older operating system such as Windows XP - 8,
+you can switch to UAC1. Tested working on Windows XP (although the serial connection for the GUI
 does not work).
 
-- **Volume management**: It may be useful to restrict the USB volume range to prevent Pico-ASHA from getting too quiet or 
-loud. The valid range is -127 (minimum) to 0 (maximum).
+- **Audio format**: Pico-ASHA offers a single format to the computer: 2 channels, 16 bit, 16000 Hz,
+which is the sample rate of the ASHA codec. The operating system converts any other audio to this format,
+so the Pico does not have to.
 
-      * **Minimum Volume**: Select the minimum USB volume that Pico-ASHA reports to the OS. Must be lower 
-than the maximum value.
+- **Volume management**: All values are in ASHA steps of 0.375 dB, from -240 to 0. Below -127 (-47.6 dB), the
+hearing devices' own floor, the level is obtained by attenuating the audio digitally.
 
-      * **Maximum Volume**: Select the maximum USB volume that Pico-ASHA reports to the OS. Must be greater 
-than the minimum value.
+      * **Min Volume**: Level at the bottom of the OS volume slider (just above mute).
+
+      * **Max Volume**: Level at 100% on the OS volume slider.
+
+      * **Digital Attenuation Below**: Under this level the hearing devices' volume stays fixed and the audio
+is attenuated digitally instead. Values below -127 behave like -127.
+
+      * **Maximum Output Level**: Equal to *Digital Attenuation Below* - *Min Volume*, so 0 or more.
+
+      * **Reference Test Gain**: Equal to *Max Volume* - *Digital Attenuation Below*, so 0 or more.
+
+    The five values are linked, and *Min Volume* <= *Digital Attenuation Below* <= *Max Volume* always holds.
+    Changing *Min Volume*, *Max Volume* or *Digital Attenuation Below* updates *Maximum Output Level* and
+    *Reference Test Gain*. Changing *Maximum Output Level* moves *Digital Attenuation Below*, and changing
+    *Reference Test Gain* moves *Max Volume*. If a change would break the order above, the neighbouring value
+    is moved along. A new Pico-ASHA starts with UAC2, Min Volume -240, Max Volume 0 and
+    Digital Attenuation Below -127. When the GUI connects to a Pico-ASHA that has already been set up,
+    it shows the values in use.
 
 !!! Note
 
     Windows can get confused when changing the volume range. It is recommended to restart Windows once you have decided on a range to use.
 
-- **Update button**: Allows saving the changed USB Audio Class version and volume range to Pico-ASHA.
+- **Update button**: Allows saving the changed USB Audio Class version and volume settings to Pico-ASHA.
 Changes persist across connections.
 
-### HCI Logging
+### HCI Logging (Debug Mode)
 
 !!! Info
     
@@ -170,7 +195,7 @@ to provide more detailed diagnostic information.
 - **HCI Start/Stop**: Click to start or stop HCI logging. Pico ASHA will restart when starting or 
 stopping HCI logging. Once stopped, the HCI log file is saved to the file set above
 
-### Log/Messages window
+### Log/Messages window (Debug Mode)
 
 The bottom section contains a log window which displays informational, warning and error messages. 
 I may ask for this to be copied into an issue if you have difficulties connecting or other issues.

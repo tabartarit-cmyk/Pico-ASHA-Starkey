@@ -37,6 +37,3 @@ cmake -DCMAKE_BUILD_TYPE=Release ..
 cmake --build .
 ```
 
-!!! Note
-
-    Linux users will most likely need to belong to the `dialout` group to gain serial port permissions.

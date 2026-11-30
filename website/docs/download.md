@@ -10,7 +10,4 @@ You can download the firmware and GUI application from the following links:
 
 !!! Note
 
-    Pico ASHA GUI is only compiled for Windows at this time. Linux users 
-    can compile it themselves if required. I do not have a Mac to build or test.
-
-    I accept [pull requests](https://github.com/shermp/Pico-ASHA/pulls) to add precompiled binaries for other OS's.
+    Pico ASHA GUI is only compiled for Windows.

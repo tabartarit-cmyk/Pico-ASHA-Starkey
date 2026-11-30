@@ -1,5 +1,8 @@
+#include <algorithm>
 #include <bitset>
+#include <cmath>
 #include <pico/assert.h>
+#include <pico/time.h>
 
 #include "hearing_aid.hpp"
 #include "asha_uuid.hpp"
@@ -51,6 +54,15 @@ static bool gatt_service_valid(gatt_client_service_t* service)
     return service->end_group_handle > 0U;
 }
 
+/* Index of the optional MFI service and of its battery characteristic in
+   HearingAid::service_arr and HearingAid::chars_arr. Keep them in sync with
+   hearing_aid.hpp:
+     services: 0 GAP, 1 DIS, 2 ASHA, 3 MFI
+     chars:    0 ROP, 1 device name, 2 manufacturer, 3 model, 4 FW version,
+               5 SW version, 6 PSM, 7 MFI battery */
+static constexpr size_t mfi_service_index = 3;
+static constexpr size_t mfi_battery_index = 7;
+
 /* Get value from (sub) array of bytes */
 template<typename T>
 static T get_val(const uint8_t *start)
@@ -97,7 +109,7 @@ void HearingAid::process()
             ha->disconnect();
             continue;
         }
-        EventType ev_type;
+        EventType ev_type = EventType::ShortLog;
         switch (ha->process_state)
         {
             case DiscoverServices:
@@ -126,6 +138,17 @@ void HearingAid::process()
                 ha->process_state = DiscoverChars;
                 break;
             case DiscoverChars: {
+                // The MFI service is optional (battery only): skip it if the
+                // aid does not have it
+                while (ha->service_index < ha->service_arr.size()
+                       && ha->service_index == mfi_service_index
+                       && !gatt_service_valid(&ha->services.mfi.service)) {
+                    ++ha->service_index;
+                }
+                if (ha->service_index >= ha->service_arr.size()) {
+                    ha->process_state = ReadChars;
+                    break;
+                }
                 ha->set_process_busy();
                 auto i = ha->service_index++; // Yes, the post-increment is on purpose
                 advanced_service_index = true;
@@ -135,6 +158,16 @@ void HearingAid::process()
                 break;
             }
             case ReadChars: {
+                // The MFI battery is optional: skip it if not discovered
+                while (ha->chars_index < ha->chars_arr.size()
+                       && ha->chars_index == mfi_battery_index
+                       && ha->services.mfi.battery.value_handle == 0U) {
+                    ++ha->chars_index;
+                }
+                if (ha->chars_index >= ha->chars_arr.size()) {
+                    ha->process_state = ConnectL2CAP;
+                    break;
+                }
                 ha->set_process_busy();
                 auto i = ha->chars_index++; // Yes, the post-increment is on purpose
                 advanced_char_index = true;
@@ -189,7 +222,13 @@ void HearingAid::process()
                 if (ha->other && ha->other->is_streaming()) {
                     ha->other->stop_request_from_other = true;
                 }
+                // A freshly ready aid has nothing to stop, so drop any stop
+                // request and ACP bookkeeping left over from a previous stream.
+                ha->stop_request_from_other = false;
+                ha->acp_wait_ticks = 0U;
+                ha->acp_write_acked = false;
                 ha->audio_state = AudioState::Ready;
+                break;
             default:
                 break;
         }
@@ -223,18 +262,6 @@ int HearingAid::num_connected()
     return num;
 }
 
-std::array<HearingAid*,2> HearingAid::connected_has()
-{
-    std::array<HearingAid*,2> has = {nullptr, nullptr};
-    size_t i = 0;
-    for (auto ha : hearing_aids) {
-        if (ha->is_connected()) {
-            has[i] = ha;
-        }
-    }
-    return has;
-}
-
 void HearingAid::on_serial_host_connected()
 {
     using namespace comm;
@@ -248,7 +275,8 @@ void HearingAid::on_serial_host_connected()
     }
     send_intro_packet((int8_t)num_connected(), intro_flags);
     USBInfo usb_info = {
-        .uac_vers = usb_settings.uac_version,
+        .uac_vers = USBInfo::pack_uac(usb_settings.uac_version,
+                                      usb_settings.dig_thr / ASHA_USB_VOL_RES),
         .min_vol = usb_settings.min_vol,
         .max_vol = usb_settings.max_vol,
         .reserved = 0
@@ -302,20 +330,100 @@ void HearingAid::set_connections_allowed(bool allowed)
     }
     if (connections_allowed && !allowed) {
         connections_allowed = false;
+        pending_disconnect_ticks = 0U;
         gap_stop_scan();
         for (auto ha : hearing_aids) {
             if (ha->is_connected()) {
                 ha->disconnect();
             }
         }
+        led_mgr.set_led(LEDManager::State::Off);
     } else if (!connections_allowed && allowed) {
         connections_allowed = true;
+        refresh_led();
         start_scan();
+    }
+}
+
+bool HearingAid::get_connections_allowed()
+{
+    return connections_allowed;
+}
+
+bool HearingAid::request_audio_restart()
+{
+    if (!connections_allowed || pending_disconnect_ticks > 0U) {
+        return false;
+    }
+    bool any_streaming = false;
+    for (auto ha : hearing_aids) {
+        if (ha->is_streaming()) {
+            any_streaming = true;
+        }
+    }
+    if (!any_streaming) {
+        return false;
+    }
+    // La boucle audio envoie l'ACP Stop à chaque aid qui diffuse. Dès que
+    // l'arrêt est confirmé (état Ready), le démarrage normal (ACP Start) repart
+    // tout seul pour les deux aids, sans attente fixe.
+    audio_restart_requested = true;
+    return true;
+}
+
+void HearingAid::request_disconnect_all()
+{
+    if (!connections_allowed) {
+        return;
+    }
+    bool any_streaming = false;
+    for (auto ha : hearing_aids) {
+        if (ha->is_streaming()) {
+            any_streaming = true;
+        }
+    }
+    audio_restart_requested = false;
+    audio_streaming_enabled = false;   // provoque l'ACP Stop sur les aids actifs
+    pending_disconnect_ticks = any_streaming ? stop_before_disconnect_ticks : 1U;
+}
+
+void HearingAid::start_pairing()
+{
+    audio_restart_requested = false;
+    pending_disconnect_ticks = 0U;
+    audio_streaming_enabled = true;
+    // Oublie les appairages (full_set_paired = false) et déconnecte les aids
+    delete_pair();
+    // Connexion automatique au premier appareil auditif trouvé, comme au
+    // démarrage lorsqu'aucune application n'est connectée en USB.
+    auto_pair_enabled = true;
+    if (!connections_allowed) {
+        set_connections_allowed(true);
+    } else {
+        gap_stop_scan();
+        refresh_led();
+        start_scan();
+    }
+}
+
+void HearingAid::refresh_led()
+{
+    if (!connections_allowed) {
+        led_mgr.set_led(LEDManager::State::Off);
+    } else if (full_set_connected()) {
+        led_mgr.set_led(LEDManager::State::On);
+    } else if (num_connected() >= 1) {
+        led_mgr.set_led_pattern(one_connected);
+    } else {
+        led_mgr.set_led_pattern(none_connected);
     }
 }
 
 void HearingAid::set_audio_streaming_enabled(bool enabled)
 {
+    // Une commande explicite annule les actions différées du bouton
+    audio_restart_requested = false;
+    pending_disconnect_ticks = 0U;
     audio_streaming_enabled = enabled;
 }
 
@@ -440,6 +548,9 @@ void HearingAid::on_disconnected(hci_con_handle_t handle, uint8_t status, uint8_
         led_mgr.set_led_pattern(one_connected);
     } else {
         led_mgr.set_led_pattern(none_connected);
+    }
+    if (!connections_allowed) {
+        led_mgr.set_led(LEDManager::State::Off);
     }
     start_scan();
 }
@@ -907,15 +1018,22 @@ void HearingAid::handle_acp_write(PACKET_HANDLER_PARAMS)
         if (att_status != ATT_ERROR_SUCCESS) {
             //LOG_ERROR("%s: ACP write failed with status: %s", ha->get_side_str(), att_err_str(att_status));
             add_event_to_buffer(ha->conn_id, EventPacket(ev_type, StatusType::ATTStatus, att_status));
-            bool const was_stopping = ha->audio_state == AudioState::Stop;
-            ha->audio_state = AudioState::Ready;
-            if (was_stopping && (!ha->other || !ha->other->is_streaming())) {
-                asha_audio_set_encoding_enabled(false);
-                asha_audio_request_stream_reset();
+            if (ha->audio_state == AudioState::Stop) {
+                // The aid cannot confirm a stop it did not accept. Leave the Stop
+                // state the same way as for a confirmed stop, so that a pending
+                // stop request from the other aid cannot be left behind.
+                ha->finish_stop();
+            } else {
+                ha->audio_state = AudioState::Ready;
             }
         } else {
             add_event_to_buffer(ha->conn_id, EventPacket(ev_type));
+            ha->acp_write_acked = true;
             if (ha->audio_state == AudioState::Stop) {
+                // From here on the aid has accepted the stop. Its ASP
+                // notification gets stop_notify_wait_ticks to arrive (see
+                // process_audio()).
+                ha->acp_wait_ticks = 0U;
                 if (ha->other && ha->other->is_streaming()) {
                     ha->other->send_acp_status(ACPStatus::other_disconnected);
                 }
@@ -967,10 +1085,6 @@ void HearingAid::handle_l2cap_cbm(PACKET_HANDLER_PARAMS)
                 }
                 break;
             }
-#ifdef PICO_ASHA_L2CAP_TX_TRACE
-            short_log(ha->conn_id, "L2CAP Tx ready Cr:%u", (unsigned)ha->credits);
-            short_log(ha->conn_id, "L2CAP Tx send S:%u", (unsigned)ha->audio_data[0]);
-#endif
             bt_status = l2cap_send(cid, ha->audio_data, ASHA_SDU_SIZE_BYTES);
             if (bt_status != ERROR_CODE_SUCCESS) {
                 short_log(ha->conn_id, "L2CAP Tx err: 0x%02X Cr:%u",
@@ -992,13 +1106,11 @@ void HearingAid::handle_l2cap_cbm(PACKET_HANDLER_PARAMS)
             if (!ha) {
                 break;
             }
-#ifdef PICO_ASHA_L2CAP_TX_TRACE
-            short_log(ha->conn_id, "%s", "L2CAP Tx sent");
-#endif
             ha->audio_data = nullptr;
             ha->audio_tx_pending_ticks = 0;
             ha->audio_sdu_gap_ticks = 0;
             ha->unset_audio_busy();
+            ha->note_tx_done();
             break;
         case L2CAP_EVENT_CHANNEL_CLOSED:
             cid = l2cap_event_channel_closed_get_local_cid(packet);
@@ -1013,6 +1125,9 @@ void HearingAid::handle_l2cap_cbm(PACKET_HANDLER_PARAMS)
             ha->audio_tx_pending_ticks = 0U;
             ha->audio_sdu_gap_ticks = 0U;
             ha->l2cap_close_ticks = 0U;
+            ha->stop_request_from_other = false;
+            ha->acp_wait_ticks = 0U;
+            ha->acp_write_acked = false;
             ha->audio_state = AudioState::AudioUnset;
             // Keep the ACL connection, then create a fresh CoC with the
             // existing PSM and service discovery data.
@@ -1053,7 +1168,13 @@ void HearingAid::handle_notification_reg(PACKET_HANDLER_PARAMS)
                 add_event_to_buffer(ha->conn_id, EventPacket(EventType::ASPNotEnable, StatusType::ATTStatus, att_status));
             } else {
                 //LOG_INFO("%s: ASP notifications enabled", ha->get_side_str());
-                ha->process_state = ProcessState::EnBattNotification;
+                // Follow the MFI battery notifications too, if the aid has the
+                // characteristic and it can notify (else the write would fail
+                // and count as an error).
+                bool const mfi_notify = ha->services.mfi.battery.value_handle != 0U
+                    && (ha->services.mfi.battery.properties & ATT_PROPERTY_NOTIFY);
+                ha->process_state = mfi_notify ? ProcessState::EnBattNotification
+                                               : ProcessState::Finalize;
                 add_event_to_buffer(ha->conn_id, EventPacket(EventType::ASPNotEnable));
             }
             break;
@@ -1097,9 +1218,25 @@ void HearingAid::handle_gatt_notification(PACKET_HANDLER_PARAMS)
                         //LOG_INFO("%s: Audio start OK", ha->get_side_str());
                         add_event_to_buffer(ha->conn_id, EventPacket(EventType::ASPStart));
                         bool const other_streaming = ha->other && ha->other->is_streaming();
+                        // The other aid has been sent its ACP Start but has not answered yet
+                        bool const other_pending = ha->other && !other_streaming
+                            && ha->other->process_state == ProcessState::Audio
+                            && (ha->other->audio_state & ~(uint32_t)AudioState::AudioBusy) == AudioState::Start;
                         ha->audio_state = AudioState::Streaming;
                         ha->audio_start_index = asha_audio_get_write_index() + (other_streaming ? 1u : 0u);
-                        asha_audio_set_encode_mono(!other_streaming);
+                        // Mono only if this aid is alone; if the other one is about to
+                        // start, encode in stereo from the beginning.
+                        asha_audio_set_encode_mono(!other_streaming && !other_pending);
+                        sync_window_reset();
+                        ha->tx_done_idx.fill(0xFFFFFFFFu);
+                        ha->sync_hold = other_pending;
+                        ha->sync_hold_ticks = 0U;
+                        if (other_streaming && ha->other->sync_hold) {
+                            // The other aid was waiting for this one: both aids now
+                            // begin on the same SDU.
+                            ha->other->audio_start_index = ha->audio_start_index;
+                            ha->other->sync_hold = false;
+                        }
                         if (!other_streaming) {
                             asha_audio_request_stream_reset();
                         }
@@ -1110,14 +1247,7 @@ void HearingAid::handle_gatt_notification(PACKET_HANDLER_PARAMS)
                         ha->first_audio_send = true;
                     } else if (ha->audio_state == AudioState::Stop) {
                         //LOG_INFO("%s: Audio stop OK", ha->get_side_str());
-                        add_event_to_buffer(ha->conn_id, EventPacket(EventType::ASPStop));
-
-                        ha->stop_request_from_other = false;
-                        ha->audio_state = AudioState::Ready;
-                        if (!ha->other || !ha->other->is_streaming()) {
-                            asha_audio_set_encoding_enabled(false);
-                            asha_audio_request_stream_reset();
-                        }
+                        ha->finish_stop();
                     }
                     break;
                 case ASPStatus::unkown_command:
@@ -1143,9 +1273,25 @@ void HearingAid::handle_gatt_notification(PACKET_HANDLER_PARAMS)
 bool HearingAid::process_audio()
 {
     using namespace comm;
-#ifdef PICO_ASHA_ENC_STATS
-    bool send_enc_times = false;
-#endif
+
+    // Actions différées du bouton BOOTSEL
+    if (audio_restart_requested) {
+        // La demande reste active tant qu'un aid diffuse encore : la branche
+        // Streaming lui envoie alors l'ACP Stop.
+        bool any_streaming = false;
+        for (auto ha : hearing_aids) {
+            if (ha->is_streaming()) {
+                any_streaming = true;
+            }
+        }
+        if (!any_streaming) {
+            audio_restart_requested = false;
+        }
+    }
+    if (pending_disconnect_ticks > 0U && --pending_disconnect_ticks == 0U) {
+        audio_streaming_enabled = true;    // rétabli pour la prochaine connexion
+        set_connections_allowed(false);
+    }
 
     uint32_t w_index = asha_audio_get_write_index();
     int16_t usb_vol_l = asha_audio_get_curr_usb_vol(AshaAudioSide::AudioLeft);
@@ -1156,10 +1302,39 @@ bool HearingAid::process_audio()
     // set in runtime settings
     auto min_vol = usb_settings.min_vol;
     auto max_vol = usb_settings.max_vol;
-    int8_t vol_l = (usb_vol_l == ASHA_USB_VOL_MUTE) ? volume_mute 
-                                                    : (int8_t)(std::clamp(usb_vol_l, min_vol, max_vol) / ASHA_USB_VOL_RES);
-    int8_t vol_r = (usb_vol_r == ASHA_USB_VOL_MUTE) ? volume_mute 
-                                                    : (int8_t)(std::clamp(usb_vol_r, min_vol, max_vol) / ASHA_USB_VOL_RES);
+
+    // Position of the OS volume slider (0..1), seen through the fixed range
+    // announced to the OS, mapped linearly (in dB) between Min and Max volume.
+    auto shape = [min_vol, max_vol](int16_t usb_vol) -> int16_t {
+        int16_t const v = std::clamp(usb_vol, (int16_t)ASHA_WIN_RANGE_MIN, (int16_t)ASHA_WIN_RANGE_MAX);
+        float const x = (float)(v - ASHA_WIN_RANGE_MIN) / (float)(ASHA_WIN_RANGE_MAX - ASHA_WIN_RANGE_MIN);
+        float const level = (float)min_vol + x * (float)(max_vol - min_vol);
+        return (int16_t)std::clamp((int)lroundf(level), (int)min_vol, (int)max_vol);
+    };
+    // The shaped level is split in two: down to the digital attenuation
+    // threshold (default: the hearing aids' floor, -47.625dB) it is sent as
+    // the ASHA volume; anything lower is produced by digitally attenuating
+    // the PCM before encoding (like a software volume control).
+    auto split = [&shape, max_vol](int16_t usb_vol, int8_t& asha_vol, uint32_t& gain_q15) {
+        int16_t const level = shape(usb_vol);
+        // The hearing aids' volume never goes above Max Volume
+        int16_t const thr = std::max<int16_t>(std::min<int16_t>(usb_settings.dig_thr, max_vol), ASHA_USB_VOL_MIN);
+        asha_vol = (int8_t)(std::max<int16_t>(level, thr) / ASHA_USB_VOL_RES);
+        int const below = (int)level - thr; // negative under the threshold
+        gain_q15 = (below >= 0)
+            ? ASHA_DIGITAL_GAIN_UNITY
+            : (uint32_t)lroundf(powf(10.0f, (float)below / (256.0f * 20.0f)) * (float)ASHA_DIGITAL_GAIN_UNITY);
+    };
+    // While muted the signal is silenced digitally too: audio already queued
+    // for the hearing aids must not be released, louder than the new level,
+    // at the moment the mute is lifted.
+    int8_t vol_l = volume_mute;
+    int8_t vol_r = volume_mute;
+    uint32_t gain_l = 0;
+    uint32_t gain_r = 0;
+    if (usb_vol_l != ASHA_USB_VOL_MUTE) { split(usb_vol_l, vol_l, gain_l); }
+    if (usb_vol_r != ASHA_USB_VOL_MUTE) { split(usb_vol_r, vol_r, gain_r); }
+    asha_audio_set_digital_gain(gain_l, gain_r);
     
     bool pcm_is_streaming = asha_audio_get_pcm_streaming_enabled();
 
@@ -1178,7 +1353,7 @@ bool HearingAid::process_audio()
         if (ha->process_state != ProcessState::Audio) { continue; }
         ha->credits = l2cap_cbm_available_credits(ha->cid);
         switch (ha->audio_state) {
-            case AudioState::Ready:
+            case AudioState::Ready: {
                 // After a zero-credit stop, wait up to the cooldown window for
                 // credits to fully replenish before restarting; starting at low
                 // credit counts immediately re-drains and produces audible
@@ -1190,10 +1365,13 @@ bool HearingAid::process_audio()
                         break;
                     }
                 }
-                if ((!ha->other || !ha->other->stop_request_from_other)
-                    && audio_streaming_enabled
-                    && pcm_is_streaming
-                    && ha->credits >= 4) {
+                bool const can_start = (!ha->other || !ha->other->stop_request_from_other)
+                                       && audio_streaming_enabled
+                                       && pcm_is_streaming
+                                       && ha->credits >= 4;
+                if (can_start
+                    && (!ha->start_blocked_by_other() || ha->sync_wait_ticks >= start_sync_timeout_ticks)) {
+                        ha->sync_wait_ticks = 0U;
                         // Sync curr_vol from the host volume so the start payload
                         // reflects what the host is currently asking for. Without
                         // this, curr_vol's class default of -128 (the ASHA mute
@@ -1203,7 +1381,13 @@ bool HearingAid::process_audio()
                         ha->set_audio_busy();
                         ha->send_acp_start();
                         ha->ready_stuck_ticks = 0;
+                } else if (can_start) {
+                    // Ready, but the other aid is not ready to start yet: wait so
+                    // that both aids start together.
+                    ++ha->sync_wait_ticks;
+                    ha->ready_stuck_ticks = 0;
                 } else if (audio_streaming_enabled && pcm_is_streaming && ha->credits < 4) {
+                    ha->sync_wait_ticks = 0U;
                     // Aid wedged with credits stuck below the start gate. Only a
                     // fresh L2CAP CoC channel resets the credit window, so force
                     // a reconnect once the stuck timeout elapses.
@@ -1214,8 +1398,10 @@ bool HearingAid::process_audio()
                     }
                 } else {
                     ha->ready_stuck_ticks = 0;
+                    ha->sync_wait_ticks = 0U;
                 }
                 break;
+            }
             case AudioState::Streaming | AudioState::AudioBusy:
                 // The normal Streaming branch intentionally does not queue a
                 // second SDU while BTstack owns the first one. Without this
@@ -1231,7 +1417,7 @@ bool HearingAid::process_audio()
                 }
                 break;
             case AudioState::Streaming:
-                if (!audio_streaming_enabled || !pcm_is_streaming) {
+                if (!audio_streaming_enabled || !pcm_is_streaming || audio_restart_requested) {
                     asha_audio_set_encoding_enabled(false);
                     asha_audio_request_stream_reset();
                     // LOG_INFO("%s: Stopping audio stream. PCM Streaming: %d, Credits: %d", 
@@ -1266,6 +1452,16 @@ bool HearingAid::process_audio()
                         // short_log(ha->conn_id, "USB L:%d R:%d", (int)usb_vol_l, (int)usb_vol_r);
                         ha->send_volume(ha->curr_vol);
                     }
+                    if (ha->sync_hold) {
+                        // Wait for the other aid's ASP start, so both begin together
+                        ha->audio_sdu_gap_ticks = 0U;
+                        bool const other_pending = ha->other
+                            && (ha->other->audio_state & ~(uint32_t)AudioState::AudioBusy) == AudioState::Start;
+                        if (other_pending && ++ha->sync_hold_ticks < peer_start_hold_ticks) {
+                            break;
+                        }
+                        ha->sync_hold = false;
+                    }
                     if (w_index == 0) {
                         break;
                     }
@@ -1277,14 +1473,22 @@ bool HearingAid::process_audio()
                         }
                         ha->curr_read_index = w_index - 1;
 
-                        // Ensure the volume is sent over CDC in case the control 
-                        // app does not have the current value
-                        auto vol_ev = EventPacket(EventType::AudioVolume);
-                        vol_ev.data.volume = ha->curr_vol;
-                        add_event_to_buffer(ha->conn_id, vol_ev);
+                        // Re-send the current volume to the aid now that it is
+                        // streaming: some aids keep the volume of the ACP Start
+                        // and ignore a stale one (silent ear after the first
+                        // start). This also reports the volume over CDC in case
+                        // the control app does not have the current value.
+                        ha->send_volume(ha->curr_vol);
 
                         // add_event_to_buffer(ha->conn_id, )
                         ha->first_audio_send = false;
+                        // Diagnostic (le texte des logs est limité à ~31 caractères) :
+                        // côté, volume envoyé, index de la 1re SDU (modulo 1000, identique
+                        // pour les deux aids s'ils démarrent alignés) et mode mono (1) / stéréo (0)
+                        short_log(ha->conn_id, "%s vol%d idx%u mono%d",
+                                  ha->rop.side() == Side::Left ? "L" : "R",
+                                  (int)ha->curr_vol, (unsigned)(ha->curr_read_index % 1000U),
+                                  (int)asha_audio_get_encode_mono());
                     }
                     if (ha->curr_read_index < w_index) {
                         if (ha->credits == 0) {
@@ -1316,10 +1520,6 @@ bool HearingAid::process_audio()
                         ha->audio_tx_pending_ticks = 0;
                         ha->set_audio_busy();
 
-#ifdef PICO_ASHA_L2CAP_TX_TRACE
-                        short_log(ha->conn_id, "L2CAP Tx req S:%u Cr:%u",
-                                  (unsigned)ha->audio_data[0], (unsigned)ha->credits);
-#endif
                         uint8_t const tx_request_status = l2cap_request_can_send_now_event(ha->cid);
                         if (tx_request_status != ERROR_CODE_SUCCESS) {
                             short_log(ha->conn_id, "L2CAP Tx req err: 0x%02X Cr:%u",
@@ -1331,27 +1531,43 @@ bool HearingAid::process_audio()
                             break;
                         }
                         enable_process_delay = true;
-#ifdef PICO_ASHA_ENC_STATS
-                        send_enc_times = true;
-#endif
                     }
+                }
+                break;
+            case AudioState::Stop:
+            case AudioState::Stop | AudioState::AudioBusy:
+                // Waiting for the aid to confirm an ACP Stop. Some aids never
+                // send the ASP notification (see stop_notify_wait_ticks), and
+                // waiting for it forever would leave this aid, and the other one
+                // through stop_request_from_other, unable to stream again. Once
+                // the ACP Stop write has been acknowledged, allow the
+                // notification a short grace period and then continue as if it
+                // had arrived. If not even the acknowledgement shows up, give up
+                // after stop_max_ticks.
+                ++ha->acp_wait_ticks;
+                if (ha->acp_write_acked && ha->acp_wait_ticks >= stop_notify_wait_ticks) {
+                    short_log(ha->conn_id, "%s", "No ASP stop, now Ready");
+                    ha->finish_stop();
+                } else if (!ha->acp_write_acked && ha->acp_wait_ticks >= stop_max_ticks) {
+                    short_log(ha->conn_id, "%s", "ACP stop t/o, now Ready");
+                    ha->finish_stop();
+                }
+                break;
+            case AudioState::Start:
+            case AudioState::Start | AudioState::AudioBusy:
+                // Counterpart of the Stop case: an aid that never answers an ACP
+                // Start with its ASP notification would stay here for good. A
+                // fresh BLE link is the only reliable way to get it going again.
+                if (++ha->acp_wait_ticks >= start_notify_timeout_ticks) {
+                    short_log(ha->conn_id, "%s", "ASP start t/o, reconnecting");
+                    ha->acp_wait_ticks = 0U;
+                    ha->disconnect();
                 }
                 break;
             default:
                 break;
         }
     }
-#ifdef PICO_ASHA_ENC_STATS
-    if (send_enc_times) {
-        auto enc_times = asha_audio_get_encoding_time_at_index(w_index == 0 ? 0 : w_index - 1);
-        EventPacket pkt1(EventType::G722EncTimings);
-        EventPacket pkt2(EventType::G722EncTimings);
-        memcpy(pkt1.data.encode_timings, enc_times, 20);
-        memcpy(pkt2.data.encode_timings, enc_times + 10, 20);
-        add_event_to_buffer(unset_conn_id, pkt1);
-        add_event_to_buffer(unset_conn_id, pkt2);
-    }
-#endif
     return enable_process_delay;
 }
 
@@ -1481,6 +1697,8 @@ void HearingAid::send_acp_start()
 
     audio_state = AudioState::Start;
     audio_sdu_gap_ticks = 0U;
+    acp_wait_ticks = 0U;
+    acp_write_acked = false;
     acp_cmd_packet[0] = ACPOpCode::start; // Opcode
     acp_cmd_packet[1] = 1u; // G.722 codec at 16KHz
     acp_cmd_packet[2] = 0u; // Unkown audio type
@@ -1499,12 +1717,106 @@ void HearingAid::send_acp_start()
     }
 }
 
+/* True if the other aid is in the audio phase but not ready to start yet (still
+   stopping, or Ready but waiting for credits / cooldown). If it is already
+   starting or streaming, this aid does not wait: it joins it. */
+bool HearingAid::start_blocked_by_other()
+{
+    if (!other || other->process_state != ProcessState::Audio) {
+        return false;
+    }
+    uint32_t const st = other->audio_state & ~(uint32_t)AudioState::AudioBusy;
+    if (st == AudioState::Stop) {
+        return true;
+    }
+    if (st != AudioState::Ready) {
+        return false;
+    }
+    bool const credits_ok = other->credits >= 4
+                            && (other->zero_credits_cooldown == 0U || other->credits >= 8);
+    return !credits_ok;
+}
+
+void HearingAid::sync_window_reset()
+{
+    sync_sum_us = 0U;
+    sync_pairs = 0U;
+    sync_bad_windows = 0U;
+    sync_start_windows_left = sync_start_windows;
+    sync_reported = false;
+}
+
+/* Called when an SDU has been completely sent to this aid. Compares the time with
+   the one of the other aid for the same SDU, and asks for a restart of both aids
+   if the offset stays too large (see sync_max_offset_us). */
+void HearingAid::note_tx_done()
+{
+    using namespace comm;
+
+    if constexpr (sync_max_offset_us == 0U) {
+        return;
+    }
+    // Measure only at the start of a stream and during silences
+    bool const start_phase = sync_start_windows_left > 0U;
+    if (!start_phase && asha_audio_get_silence_ms() < sync_silence_min_ms) {
+        sync_sum_us = 0U;
+        sync_pairs = 0U;
+        return;
+    }
+    if (curr_read_index == 0U) {
+        return;
+    }
+    uint32_t const idx = curr_read_index - 1U;
+    uint32_t const now = time_us_32();
+    size_t const slot = idx % tx_done_idx.size();
+    tx_done_idx[slot] = idx;
+    tx_done_us[slot] = now;
+
+    if (!other || !other->is_streaming() || !is_streaming() || sync_hold || other->sync_hold) {
+        sync_window_reset();
+        return;
+    }
+    if (other->tx_done_idx[slot] != idx) {
+        return;     // the other aid has not finished this SDU yet
+    }
+    int32_t const d = (int32_t)(now - other->tx_done_us[slot]);
+    sync_sum_us += (uint64_t)(d < 0 ? -d : d);
+    if (++sync_pairs < sync_window_pairs) {
+        return;
+    }
+    uint32_t const mean_us = (uint32_t)(sync_sum_us / sync_pairs);
+    sync_sum_us = 0U;
+    sync_pairs = 0U;
+    if (!sync_reported) {
+        sync_reported = true;
+        short_log(conn_id, "L/R offset: %lu us", (unsigned long)mean_us);
+    }
+    if (start_phase && sync_start_windows_left > 0U) {
+        --sync_start_windows_left;
+    }
+    if (mean_us <= sync_max_offset_us) {
+        sync_bad_windows = 0U;
+        sync_attempts = 0U;
+        return;
+    }
+    uint32_t const bad_limit = start_phase ? sync_bad_windows_limit : sync_silence_bad_windows;
+    if (++sync_bad_windows >= bad_limit && sync_attempts < sync_max_auto_attempts) {
+        ++sync_attempts;
+        short_log(conn_id, "Resync: L/R offset %lu us (%lu/%lu)", (unsigned long)mean_us,
+                  (unsigned long)sync_attempts, (unsigned long)sync_max_auto_attempts);
+        sync_window_reset();
+        request_audio_restart();
+    }
+}
+
 void HearingAid::send_acp_stop()
 {
     using namespace comm;
 
     audio_state = AudioState::Stop;
     audio_sdu_gap_ticks = 0U;
+    acp_wait_ticks = 0U;
+    acp_write_acked = false;
     acp_cmd_packet[0] = ACPOpCode::stop;
     uint8_t res = gatt_client_write_value_of_characteristic(&HearingAid::handle_acp_write,
                                                             conn_handle,
@@ -1515,6 +1827,25 @@ void HearingAid::send_acp_stop()
         //LOG_ERROR("%s: ACP Write: Stop error %s", get_side_str(), bt_err_str(res));
         add_event_to_buffer(conn_id, EventPacket(EventType::ACPStop, StatusType::BtstackStatus, res));
         disconnect();
+    }
+}
+
+void HearingAid::finish_stop()
+{
+    using namespace comm;
+
+    // Single exit from AudioState::Stop. It is taken when the aid confirms the
+    // stop with its ASP notification, when the ACP Stop write fails, and when the
+    // confirmation never comes (see process_audio()). The event lets the control
+    // application show the aid as no longer streaming.
+    add_event_to_buffer(conn_id, EventPacket(EventType::ASPStop));
+
+    stop_request_from_other = false;
+    acp_wait_ticks = 0U;
+    audio_state = AudioState::Ready;
+    if (!other || !other->is_streaming()) {
+        asha_audio_set_encoding_enabled(false);
+        asha_audio_request_stream_reset();
     }
 }
 
@@ -1565,6 +1896,9 @@ void HearingAid::close_l2cap_for_recovery()
     audio_tx_pending_ticks = 0U;
     audio_sdu_gap_ticks = 0U;
     l2cap_close_ticks = 0U;
+    stop_request_from_other = false;
+    acp_wait_ticks = 0U;
+    acp_write_acked = false;
     process_state = ProcessState::CloseL2CAP;
 
     uint8_t const result = l2cap_disconnect(cid);
@@ -1613,6 +1947,11 @@ void HearingAid::reset()
     audio_sdu_gap_ticks = 0U;
     l2cap_close_ticks = 0U;
     stop_request_from_other = false;
+    acp_wait_ticks = 0U;
+    acp_write_acked = false;
+    sync_wait_ticks = 0U;
+    sync_hold = false;
+    sync_hold_ticks = 0U;
 
     if (!cached) {
         memset(addr, 0U, sizeof(bd_addr_t));

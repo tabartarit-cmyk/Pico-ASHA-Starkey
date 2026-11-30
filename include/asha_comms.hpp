@@ -31,6 +31,7 @@ namespace comm
         Cmd,
         Advert,
         USBInfo,
+        PhoneInfo,
     };
 
     enum class StatusType : uint8_t
@@ -49,6 +50,7 @@ namespace comm
         PARuntimeSettingsErr,
         PAMaxConnected,
         PAASHAServiceNotFound,
+        PAMFIServiceNotFound,
     };
 
     enum class EventType : uint8_t
@@ -110,6 +112,10 @@ namespace comm
         IntroPacket,
         PairBond,
         USBSettings,
+        PhonePairing,
+        PhoneForget,
+        PhoneSettings,
+        AudioRestart,   // ACP Stop puis relance du flux (comme un appui simple sur BOOTSEL)
     };
 
     enum class CmdStatus : uint8_t
@@ -156,11 +162,26 @@ namespace comm
     {
         // USB Audio Class Version (1 or 2)
         uint16_t uac_vers;
-        // Minimum volume. Must be in range -12,192 - 0
+        // Minimum volume. Must be in range -23,040 - 0 (below -12,192 the
+        // level is produced by digital attenuation)
         int16_t  min_vol;
-        // Maximum volume. Must be in range -12,192 - 0
+        // Maximum volume. Must be in range -23,040 - 0
         int16_t  max_vol;
+        // Unused, always 0
         uint16_t reserved;
+
+        // uac_vers carries more than the UAC version, so the packet keeps its size:
+        //   bits 0-1 : UAC version (1 or 2)
+        //   bits 2-9 : -(digital attenuation threshold, in 0.375dB steps), 1-240.
+        //              Below this level the hearing aids' volume stays fixed and
+        //              the signal is attenuated digitally instead.
+        // 0 in those bits (older clients) means the default (-127 steps).
+        static constexpr uint16_t pack_uac(uint16_t uac, int dig_thr_steps)
+        {
+            return (uint16_t)((uac & 3u) | (((unsigned)(-dig_thr_steps) & 0xFFu) << 2));
+        }
+        uint16_t uac() const { return (uint16_t)(uac_vers & 3u); }
+        int dig_thr_steps() const { return ((uac_vers >> 2) & 0xFFu) == 0 ? -127 : -(int)((uac_vers >> 2) & 0xFFu); }
 
         bool operator==(const USBInfo&) const = default;
     };
@@ -190,6 +211,20 @@ namespace comm
     };
 
     static_assert(sizeof(RemoteInfo) == 184);
+
+    // State of the Bluetooth audio input (smartphone). Only sent by firmware
+    // built with PICO_ASHA_A2DP.
+    struct PhoneInfo
+    {
+        uint8_t flags;      // bit 0: pairing mode, bit 1: phone connected, bit 2: phone audio playing
+        uint8_t reserved;
+        int16_t duck;
+        int16_t level;
+        uint8_t addr[6];
+        char    name[28];
+    };
+
+    static_assert(sizeof(PhoneInfo) == 40);
 
     struct EventPacket
     {
@@ -254,6 +289,11 @@ namespace comm
                 uint8_t reserved[3];
             } pair_bond;
             USBInfo usb_settings;
+            bool      phone_pairing_enabled;
+            struct {
+                int16_t duck;   // USB attenuation while the phone plays, in 0.375 dB steps (-240 = mute)
+                int16_t level;  // level of the phone audio, in 0.375 dB steps
+            } phone_settings;
         } data;
     };
 
@@ -296,6 +336,7 @@ namespace comm
 
     void send_intro_packet(int8_t num_connections, uint16_t flags = 0x00);
     void send_usb_info_packet(USBInfo const& usb_info);
+    void send_phone_info_packet(PhoneInfo const& phone_info);
     void send_remote_info_packet(RemoteInfo const& remote_info);
     void send_advertising_packet(AdvertisingPacket const& ad_packet);
 

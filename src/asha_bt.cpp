@@ -3,10 +3,11 @@
 #include <hardware/watchdog.h>
 
 #include "asha_bt.hpp"
+#include "asha_button.hpp"
 #include "asha_comms.hpp"
 #include "asha_uuid.hpp"
+#include "gatt_server.hpp"
 #include "hearing_aid.hpp"
-#include "util.hpp"
 
 namespace asha
 {
@@ -120,6 +121,12 @@ extern "C" void bt_main()
     gatt_client_init();
     gatt_client_set_required_security_level(LEVEL_0);
 
+    /* Init a minimal GATT server (GAP, GATT, Device Information). Hearing
+       aids query the central too: the Starkey aids send an ATT request for the
+       PnP ID right after connecting. If it stays unanswered, the 30 s ATT
+       transaction timeout expires and the aid drops the connection. */
+    gatt_server_init();
+
     /* Setup main packet handlers */
     hci_event_cb_reg.callback = &hci_event_handler;
     hci_add_event_handler(&hci_event_cb_reg);
@@ -184,12 +191,16 @@ static void process_serial_cmds()
             case Command::USBSettings:
                 {
                     USBInfo& info = cmd_pkt.data.usb_settings;
-                    USBSettings settings = {.uac_version = info.uac_vers, .min_vol = info.min_vol, .max_vol = info.max_vol};
+                    USBSettings settings = {.uac_version = info.uac(), .min_vol = info.min_vol, .max_vol = info.max_vol, .dig_thr = (int16_t)(info.dig_thr_steps() * ASHA_USB_VOL_RES)};
                     if (settings && settings != runtime_settings.get_usb_settings()) {
                         RuntimeSettings::defer_usb_settings(settings);
                         watchdog_enable(10, true);
                     }
                 }
+                break;
+            case Command::AudioRestart:
+                // Même effet qu'un appui simple sur le bouton BOOTSEL
+                HearingAid::request_audio_restart();
                 break;
             default:
                 cmd_pkt.cmd_status = CmdStatus::CmdError;
@@ -203,6 +214,9 @@ static void audio_timer_handler(btstack_timer_source_t* timer)
 {
     btstack_run_loop_set_timer(timer, ha_audio_interval_ms);
     btstack_run_loop_add_timer(timer);
+
+    // Bouton BOOTSEL (lecture toutes les 10 ms, actions au relâchement)
+    button::service();
 
     // First process audio
     if (HearingAid::process_audio()) {
@@ -241,8 +255,14 @@ static void auto_pair_timer_handler([[maybe_unused]] btstack_timer_source_t * ti
 void delay_start_timer_handler(btstack_timer_source_t *timer)
 {
     // If dumping HCI packets, we want wait for USB CDC to ensure
-    // no packets are lost
-    if (runtime_settings.get_hci_dump_enabled() && !comm::usb_connected()) {
+    // no packets are lost. Do not wait forever: the HCI dump setting is kept
+    // in flash (and the control application turns it on automatically), so
+    // the adapter must still start when no application opens the CDC port.
+    constexpr int hci_dump_wait_max_ticks = 100; // 100 x 100 ms = 10 s
+    static int hci_dump_wait_ticks = 0;
+    if (runtime_settings.get_hci_dump_enabled() && !comm::usb_connected()
+        && hci_dump_wait_ticks < hci_dump_wait_max_ticks) {
+        ++hci_dump_wait_ticks;
         btstack_run_loop_set_timer(timer, 100);
         btstack_run_loop_add_timer(timer);
         return;
@@ -352,9 +372,6 @@ AdvertisingReport::AdvertisingReport(uint8_t* packet, bool extended)
         data = gap_event_advertising_report_get_data(packet);
     }
     check_if_ha(length, data);
-#ifdef ASHA_AD_DUMP
-    dump_advertisement_data(data, length);
-#endif
 }
 
 void AdvertisingReport::check_if_ha(uint8_t length, const uint8_t * data)
